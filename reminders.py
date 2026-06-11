@@ -39,12 +39,12 @@ def warn(msg: str) -> None:
     WARNINGS.append(msg)
     print(f"reminders: {msg}", file=sys.stderr)
 
-def load_config() -> dict:
-    with open(CONFIG_FILE, 'r') as config:
+def load_config(config_file: Path) -> dict:
+    with open(config_file, 'r') as config:
         return yaml.safe_load(config)
 
-def create_config() -> None:
-    config_dir = os.path.dirname(CONFIG_FILE)
+def create_config(config_file: Path) -> None:
+    config_dir = os.path.dirname(config_file)
     if not os.path.exists(config_dir):
         os.makedirs(config_dir)
 
@@ -55,13 +55,13 @@ paths:
   - \"{reminders_file}"
     '''
 
-    with open(CONFIG_FILE, 'w') as f:
+    with open(config_file, 'w') as f:
         f.write(default_config)
 
     default_reminders = f'''
 - name: "Example Reminder"\n
   desc: "This is an example. Edit configuration at {config_dir}."
-  next: {TODAY.strftime("%Y-%m-%d")} 
+  next: {TODAY.strftime("%Y-%m-%d")}
   last:
   freq:
     '''
@@ -432,20 +432,24 @@ def mark_done(config: dict, query: str) -> None:
 def main():
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
     parser.add_argument('--summary', action='store_true', help="Pretty-print a summary of all reminders.")
+    parser.add_argument('--config', metavar='PATH', help="Use an alternate config file.")
     subparsers = parser.add_subparsers(dest='command')
     done_parser = subparsers.add_parser('done', help="Mark a reminder as completed (bumps its `last` to today).")
     done_parser.add_argument('name', help="Reminder name (or its slug).")
     args = parser.parse_args()
 
-    if not os.path.isfile(CONFIG_FILE):
-        create_config()
+    config_file = Path(args.config).expanduser() if args.config else CONFIG_FILE
+    if not config_file.is_file():
+        if args.config:
+            sys.exit(f"reminders: config not found: {config_file}")
+        create_config(config_file)
 
     try:
-        config = load_config()
+        config = load_config(config_file)
     except yaml.YAMLError as e:
-        sys.exit(f"reminders: invalid config {CONFIG_FILE}: {e}")
+        sys.exit(f"reminders: invalid config {config_file}: {e}")
     if not config or not config.get('paths'):
-        sys.exit(f"reminders: no paths configured in {CONFIG_FILE}")
+        sys.exit(f"reminders: no paths configured in {config_file}")
 
     if args.command == 'done':
         mark_done(config, args.name)
