@@ -40,6 +40,24 @@ def warn(msg: str) -> None:
     WARNINGS.append(msg)
     print(f"reminders: {msg}", file=sys.stderr)
 
+def is_automated() -> bool:
+    """True when we're likely running unattended (systemd timer, cron) rather
+    than interactively. systemd sets INVOCATION_ID/JOURNAL_STREAM for its units;
+    otherwise a missing tty is a good proxy for "nobody is watching stderr"."""
+    if os.getenv('INVOCATION_ID') or os.getenv('JOURNAL_STREAM'):
+        return True
+    return not sys.stderr.isatty()
+
+def fatal(msg: str) -> None:
+    """Print a critical error and exit. On an unattended run also raise a desktop
+    notification, since stderr just disappears into the journal there."""
+    if is_automated() and shutil.which('notify-send'):
+        try:
+            send_notification("Reminders: error", msg)
+        except Exception:
+            pass  # never let a broken notifier mask the original error
+    sys.exit(f"reminders: {msg}")
+
 class Reminder(BaseModel):
     """A single reminder entry. Validation lives here so every code path that
     reads a reminder gets the same rules and the same error messages."""
@@ -561,15 +579,15 @@ def main():
     config_file = Path(args.config).expanduser() if args.config else CONFIG_FILE
     if not config_file.is_file():
         if args.config:
-            sys.exit(f"reminders: config not found: {config_file}")
+            fatal(f"config not found: {config_file}")
         create_config(config_file)
 
     try:
         config = load_config(config_file)
     except yaml.YAMLError as e:
-        sys.exit(f"reminders: invalid config {config_file}: {e}")
+        fatal(f"invalid config {config_file}: {e}")
     if not config or not config.get('paths'):
-        sys.exit(f"reminders: no paths configured in {config_file}")
+        fatal(f"no paths configured in {config_file}")
 
     if args.command == 'done':
         if args.name:
@@ -584,7 +602,7 @@ def main():
         return
 
     if shutil.which('notify-send') is None:
-        sys.exit("reminders: notify-send not found (install libnotify)")
+        fatal("notify-send not found (install libnotify)")
 
     state = load_state()
     seen = {}

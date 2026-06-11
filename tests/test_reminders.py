@@ -256,6 +256,34 @@ def test_duplicate_names_warn(monkeypatch, notifications):
     assert len(r.WARNINGS) == 1
 
 
+# --- fatal / automated-run notification ---
+
+def test_fatal_notifies_when_automated(monkeypatch, notifications):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')  # masquerade as a systemd unit
+    monkeypatch.setattr(r.shutil, 'which', lambda _: '/usr/bin/notify-send')
+    with pytest.raises(SystemExit):
+        r.fatal('invalid config')
+    assert notifications == [('Reminders: error', 'invalid config')]
+
+
+def test_fatal_silent_when_interactive(monkeypatch, notifications):
+    monkeypatch.delenv('INVOCATION_ID', raising=False)
+    monkeypatch.delenv('JOURNAL_STREAM', raising=False)
+    monkeypatch.setattr(r.sys.stderr, 'isatty', lambda: True)
+    monkeypatch.setattr(r.shutil, 'which', lambda _: '/usr/bin/notify-send')
+    with pytest.raises(SystemExit):
+        r.fatal('invalid config')
+    assert notifications == []
+
+
+def test_fatal_no_notifier_just_exits(monkeypatch, notifications):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')
+    monkeypatch.setattr(r.shutil, 'which', lambda _: None)
+    with pytest.raises(SystemExit):
+        r.fatal('notify-send not found')
+    assert notifications == []
+
+
 # --- file reading ---
 
 def test_read_reminders_empty_file(tmp_path):
