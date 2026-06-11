@@ -99,6 +99,15 @@ def save_state(state: dict) -> None:
             f,
         )
 
+def prune_state(state: dict, seen: dict) -> None:
+    # Skip pruning if anything failed to load: a reminder we couldn't read
+    # would otherwise lose its state and re-notify once fixed.
+    if WARNINGS:
+        return
+    for key in list(state):
+        if key not in seen:
+            del state[key]
+
 def _freq_to_days(freq: str) -> float:
     unit, value = freq[-1], int(freq[:-1])
     return {'h': value / 24, 'd': value, 'w': value * 7, 'm': value * 30, 'y': value * 365}[unit]
@@ -199,11 +208,14 @@ def get_trigger_date(reminder: dict):
         trigger_date = _as_datetime(next_date) - parse_freq(reminder['early'])
     return trigger_date, next_date
 
-def check_reminder(reminder: dict, state: dict) -> None:
+def check_reminder(reminder: dict, state: dict, seen: dict) -> None:
     if not isinstance(reminder, dict) or not reminder.get('name'):
         raise ValueError("entry has no 'name'")
     name = reminder['name']
     reminder_id = slugify(str(name))
+    if reminder_id in seen:
+        warn(f"{seen[reminder_id]!r} and {name!r} share the id '{reminder_id}' and will share notification state")
+    seen[reminder_id] = name
 
     trigger_date, next_date = get_trigger_date(reminder)
     if trigger_date is None:
@@ -230,10 +242,10 @@ def check_reminder(reminder: dict, state: dict) -> None:
     send_notification(summary, body)
     state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
 
-def check_reminders(reminders: list, state: dict, source: str) -> None:
+def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> None:
     for reminder in reminders:
         try:
-            check_reminder(reminder, state)
+            check_reminder(reminder, state, seen)
         except Exception as e:
             label = reminder.get('name') if isinstance(reminder, dict) else reminder
             warn(f"skipping {label!r} in {source}: {e}")
@@ -357,6 +369,7 @@ def main():
         sys.exit("reminders: notify-send not found (install libnotify)")
 
     state = load_state()
+    seen = {}
 
     for path in config['paths']:
         full_path = os.path.expanduser(path)
@@ -365,8 +378,9 @@ def main():
         except (OSError, yaml.YAMLError) as e:
             report_file_error(full_path, e, state)
             continue
-        check_reminders(reminders, state, full_path)
+        check_reminders(reminders, state, seen, full_path)
 
+    prune_state(state, seen)
     save_state(state)
 
 if __name__ == "__main__":
