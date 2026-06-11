@@ -1,0 +1,361 @@
+import datetime
+
+import pytest
+import yaml
+from dateutil.relativedelta import relativedelta
+
+import reminders as r
+
+
+@pytest.fixture(autouse=True)
+def isolate(monkeypatch, tmp_path):
+    monkeypatch.setattr(r, 'WARNINGS', [])
+    monkeypatch.setattr(r, 'DATA_DIR', tmp_path / 'data')
+    monkeypatch.setattr(r, 'STATE_FILE', tmp_path / 'data' / 'state.json')
+
+
+def freeze(monkeypatch, today: datetime.date, hour: int = 12):
+    monkeypatch.setattr(r, 'TODAY', today)
+    monkeypatch.setattr(r, 'NOW', datetime.datetime(today.year, today.month, today.day, hour, 0))
+
+
+@pytest.fixture
+def notifications(monkeypatch):
+    sent = []
+    monkeypatch.setattr(r, 'send_notification', lambda summary, body: sent.append((summary, body)))
+    return sent
+
+
+# --- parse_freq / _freq_to_days / calc_cooldown ---
+
+@pytest.mark.parametrize('freq,expected', [
+    ('4h', relativedelta(hours=4)),
+    ('3d', relativedelta(days=3)),
+    ('2w', relativedelta(weeks=2)),
+    ('6m', relativedelta(months=6)),
+    ('1y', relativedelta(years=1)),
+])
+def test_parse_freq(freq, expected):
+    assert r.parse_freq(freq) == expected
+
+
+def test_parse_freq_unknown_unit():
+    with pytest.raises(ValueError):
+        r.parse_freq('3x')
+
+
+def test_parse_freq_missing_value():
+    with pytest.raises(ValueError):
+        r.parse_freq('h')
+
+
+@pytest.mark.parametrize('freq,days', [
+    ('12h', 0.5), ('3d', 3), ('2w', 14), ('6m', 180), ('1y', 365),
+])
+def test_freq_to_days(freq, days):
+    assert r._freq_to_days(freq) == days
+
+
+@pytest.mark.parametrize('reminder,cooldown', [
+    ({'freq': '4h'}, relativedelta(hours=1)),
+    ({'freq': '3d'}, relativedelta(days=1)),
+    ({'freq': '2w'}, relativedelta(weeks=1)),
+    ({'freq': '6m'}, relativedelta(months=1)),
+    ({'next': datetime.datetime(2026, 6, 15, 9, 0)}, relativedelta(hours=1)),
+    ({'next': datetime.date(2026, 6, 15)}, relativedelta(days=1)),
+])
+def test_calc_cooldown(reminder, cooldown):
+    assert r.calc_cooldown(reminder) == cooldown
+
+
+# --- date clamping (leap day, short months) ---
+
+@pytest.mark.parametrize('ymd,expected', [
+    ((2026, 2, 29), datetime.date(2026, 2, 28)),
+    ((2024, 2, 29), datetime.date(2024, 2, 29)),
+    ((2026, 6, 31), datetime.date(2026, 6, 30)),
+    ((2026, 6, 15), datetime.date(2026, 6, 15)),
+])
+def test_clamp_date(ymd, expected):
+    assert r._clamp_date(*ymd) == expected
+
+
+def test_yearly_leap_day_on_common_year(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 3, 1))
+    _, target = r.get_trigger_date({'name': 'x', 'yearly': '02-29'})
+    assert target == datetime.date(2026, 2, 28)
+
+
+def test_yearly_advances_after_late_window(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    _, target = r.get_trigger_date({'name': 'x', 'yearly': '02-29'})
+    assert target == datetime.date(2027, 2, 28)
+
+
+def test_monthly_clamps_to_short_month(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 2, 15))
+    _, target = r.get_trigger_date({'name': 'x', 'monthly': '31'})
+    assert target == datetime.date(2026, 2, 28)
+
+
+def test_monthly_advances_after_late_window(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    _, target = r.get_trigger_date({'name': 'x', 'monthly': '1'})
+    assert target == datetime.date(2026, 7, 1)
+
+
+def test_monthly_december_advances_to_january(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 12, 20))
+    _, target = r.get_trigger_date({'name': 'x', 'monthly': '5'})
+    assert target == datetime.date(2027, 1, 5)
+
+
+# --- weekly trigger ---
+
+def weekday_name(date: datetime.date) -> str:
+    return r._DAY_NAMES[date.weekday()]
+
+
+def test_weekly_fires_today(monkeypatch):
+    today = datetime.date(2026, 6, 11)
+    freeze(monkeypatch, today)
+    trigger, target = r.get_trigger_date({'name': 'x', 'weekly': weekday_name(today)})
+    assert target == today
+    assert trigger == today
+
+
+def test_weekly_late_window(monkeypatch):
+    today = datetime.date(2026, 6, 11)
+    freeze(monkeypatch, today)
+    yesterday = today - datetime.timedelta(days=1)
+    _, target = r.get_trigger_date({'name': 'x', 'weekly': weekday_name(yesterday)})
+    assert target == yesterday
+
+
+def test_weekly_upcoming(monkeypatch):
+    today = datetime.date(2026, 6, 11)
+    freeze(monkeypatch, today)
+    past = today - datetime.timedelta(days=3)
+    _, target = r.get_trigger_date({'name': 'x', 'weekly': weekday_name(past)})
+    assert target == today + datetime.timedelta(days=4)
+
+
+def test_weekly_accepts_short_names(monkeypatch):
+    today = datetime.date(2026, 6, 11)
+    freeze(monkeypatch, today)
+    _, target = r.get_trigger_date({'name': 'x', 'weekly': weekday_name(today)[:3].upper()})
+    assert target == today
+
+
+def test_weekly_unknown_day_raises(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    with pytest.raises(ValueError):
+        r.get_trigger_date({'name': 'x', 'weekly': 'someday'})
+
+
+# --- get_trigger_date ---
+
+def test_next_only(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    next_date = datetime.date(2026, 6, 15)
+    trigger, target = r.get_trigger_date({'name': 'x', 'next': next_date})
+    assert (trigger, target) == (next_date, next_date)
+
+
+def test_next_with_early(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    trigger, target = r.get_trigger_date({'name': 'x', 'next': datetime.date(2026, 6, 15), 'early': '3d'})
+    assert trigger == datetime.datetime(2026, 6, 12)
+    assert target == datetime.date(2026, 6, 15)
+
+
+def test_last_plus_freq(monkeypatch):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    _, target = r.get_trigger_date({'name': 'x', 'last': datetime.date(2026, 6, 1), 'freq': '1w'})
+    assert target == datetime.date(2026, 6, 8)
+
+
+def test_last_without_freq_raises():
+    with pytest.raises(ValueError):
+        r.get_trigger_date({'name': 'x', 'last': datetime.date(2026, 6, 1)})
+
+
+def test_no_trigger():
+    assert r.get_trigger_date({'name': 'x'}) == (None, None)
+
+
+# --- check_reminders ---
+
+def test_overdue_fires_and_sets_state(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state, seen = {}, {}
+    r.check_reminders([{'name': 'Dentist', 'next': datetime.date(2026, 6, 10)}], state, seen, 'test')
+    assert notifications == [('Dentist', '2026-06-10')]
+    assert state['dentist']['target_date'] == '2026-06-10'
+
+
+def test_future_does_not_fire(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    r.check_reminders([{'name': 'Dentist', 'next': datetime.date(2026, 6, 20)}], {}, {}, 'test')
+    assert notifications == []
+
+
+def test_cooldown_suppresses_refire(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(hours=2),
+                         'target_date': '2026-06-10', 'done': False}}
+    r.check_reminders([{'name': 'Dentist', 'next': datetime.date(2026, 6, 10)}], state, {}, 'test')
+    assert notifications == []
+
+
+def test_refire_after_cooldown_is_tagged_late(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(days=2),
+                         'target_date': '2026-06-10', 'done': False}}
+    r.check_reminders([{'name': 'Dentist', 'next': datetime.date(2026, 6, 10)}], state, {}, 'test')
+    assert notifications == [('Dentist', '2026-06-10 [LATE]')]
+
+
+def test_fixed_schedule_fires_once_per_occurrence(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'rent': {'last_notified': r.NOW - datetime.timedelta(days=5),
+                      'target_date': '2026-06-11', 'done': False}}
+    r.check_reminders([{'name': 'Rent', 'monthly': '11'}], state, {}, 'test')
+    assert notifications == []
+
+
+def test_done_flag_suppresses(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(days=2),
+                         'target_date': '2026-06-10', 'done': True}}
+    r.check_reminders([{'name': 'Dentist', 'next': datetime.date(2026, 6, 10)}], state, {}, 'test')
+    assert notifications == []
+
+
+def test_bad_entry_does_not_block_others(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    reminders = [
+        {'desc': 'no name'},
+        {'name': 'Broken', 'last': datetime.date(2026, 6, 1)},
+        {'name': 'Works', 'next': datetime.date(2026, 6, 10)},
+    ]
+    r.check_reminders(reminders, {}, {}, 'test')
+    assert [s for s, _ in notifications] == ['Works']
+    assert len(r.WARNINGS) == 2
+
+
+def test_duplicate_names_warn(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    reminders = [{'name': 'Same'}, {'name': 'Same'}]
+    r.check_reminders(reminders, {}, {}, 'test')
+    assert len(r.WARNINGS) == 1
+
+
+# --- file reading ---
+
+def test_read_reminders_empty_file(tmp_path):
+    path = tmp_path / 'empty.yaml'
+    path.write_text('')
+    assert r.read_reminders(str(path)) == []
+
+
+def test_read_reminders_non_list(tmp_path):
+    path = tmp_path / 'bad.yaml'
+    path.write_text('key: value')
+    with pytest.raises(yaml.YAMLError):
+        r.read_reminders(str(path))
+
+
+def test_read_reminders_missing_file(tmp_path):
+    with pytest.raises(OSError):
+        r.read_reminders(str(tmp_path / 'nope.yaml'))
+
+
+# --- state ---
+
+def test_state_roundtrip(monkeypatch):
+    now = datetime.datetime(2026, 6, 11, 12, 0)
+    state = {'a': {'last_notified': now, 'target_date': '2026-06-10', 'done': True}}
+    r.save_state(state)
+    assert r.load_state() == state
+
+
+def test_prune_removes_stale_entries():
+    now = datetime.datetime(2026, 6, 11, 12, 0)
+    state = {
+        'kept': {'last_notified': now, 'target_date': '', 'done': False},
+        'stale': {'last_notified': now, 'target_date': '', 'done': False},
+        '_error:/old/path.yaml': {'last_notified': now, 'target_date': '', 'done': False},
+    }
+    r.prune_state(state, {'kept': 'Kept'})
+    assert list(state) == ['kept']
+
+
+def test_prune_skipped_after_warnings():
+    r.warn('something failed')
+    now = datetime.datetime(2026, 6, 11, 12, 0)
+    state = {'stale': {'last_notified': now, 'target_date': '', 'done': False}}
+    r.prune_state(state, {})
+    assert 'stale' in state
+
+
+# --- done / bump_last ---
+
+SAMPLE = '''\
+# my reminders
+
+# water often
+- name: "Water the plants"
+  last: 2026-04-28
+  freq: 1w
+
+- name: "Other task"
+  last: 2026-01-01
+  freq: 1m
+'''
+
+
+def test_bump_last_rewrites_only_target_entry(tmp_path):
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    r.bump_last(str(path), 'Water the plants', '2026-06-11')
+    content = path.read_text()
+    assert '  last: 2026-06-11\n' in content
+    assert 'last: 2026-01-01' in content
+    assert '# my reminders' in content
+    assert '# water often' in content
+
+
+def test_bump_last_inserts_when_missing(tmp_path):
+    path = tmp_path / 'reminders.yaml'
+    path.write_text('- name: "New habit"\n  freq: 1w\n')
+    r.bump_last(str(path), 'New habit', '2026-06-11')
+    parsed = yaml.safe_load(path.read_text())
+    assert parsed[0]['last'] == datetime.date(2026, 6, 11)
+
+
+def test_mark_done_bumps_recurring(monkeypatch, tmp_path, capsys):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    r.mark_done({'paths': [str(path)]}, 'water the plants')
+    parsed = yaml.safe_load(path.read_text())
+    assert parsed[0]['last'] == datetime.date(2026, 6, 11)
+    assert 'next due 2026-06-18' in capsys.readouterr().out
+
+
+def test_mark_done_silences_one_time(monkeypatch, tmp_path, capsys):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text('- name: "Dentist"\n  next: 2026-06-10\n')
+    r.mark_done({'paths': [str(path)]}, 'Dentist')
+    state = r.load_state()
+    assert state['dentist']['done'] is True
+    assert state['dentist']['target_date'] == '2026-06-10'
+
+
+def test_mark_done_unknown_exits(monkeypatch, tmp_path):
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    with pytest.raises(SystemExit):
+        r.mark_done({'paths': [str(path)]}, 'nope')
