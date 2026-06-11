@@ -19,6 +19,7 @@ import subprocess
 import datetime
 from pathlib import Path
 from dateutil.relativedelta import relativedelta
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
 from rich.console import Console
 from rich.table import Table
 from rich import box
@@ -38,6 +39,75 @@ WARNINGS = []
 def warn(msg: str) -> None:
     WARNINGS.append(msg)
     print(f"reminders: {msg}", file=sys.stderr)
+
+class Reminder(BaseModel):
+    """A single reminder entry. Validation lives here so every code path that
+    reads a reminder gets the same rules and the same error messages."""
+    model_config = ConfigDict(extra='forbid')  # reject typo'd keys like `freqq:`
+
+    name: str
+    desc: str | None = None
+    early: str | None = None
+    next: datetime.datetime | datetime.date | None = None
+    last: datetime.datetime | datetime.date | None = None
+    freq: str | None = None
+    weekly: str | None = None
+    monthly: int | None = Field(default=None, ge=1, le=31)
+    yearly: str | None = None
+
+    @field_validator('next', 'last', mode='before')
+    @classmethod
+    def _parse_when(cls, v):
+        # Unquoted YAML dates arrive as native date/datetime; parse quoted
+        # strings to the same types so a dated value never becomes a datetime
+        # (which would get the tighter hourly re-notification cadence).
+        if isinstance(v, str):
+            return datetime.datetime.fromisoformat(v) if 'T' in v else datetime.date.fromisoformat(v)
+        return v
+
+    @field_validator('freq', 'early')
+    @classmethod
+    def _check_freq(cls, v):
+        if v is not None:
+            parse_freq(v)  # raises on a bad unit/value
+        return v
+
+    @field_validator('weekly')
+    @classmethod
+    def _check_weekly(cls, v):
+        if v is None:
+            return v
+        key = v.strip().lower()
+        if key not in WEEKDAYS:
+            raise ValueError(f"unknown weekday: {v!r}")
+        return key
+
+    @field_validator('yearly')
+    @classmethod
+    def _check_yearly(cls, v):
+        if v is None:
+            return v
+        try:
+            month, day = (int(p) for p in str(v).split('-'))
+        except ValueError:
+            raise ValueError(f"yearly must be 'MM-DD', got {v!r}")
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            raise ValueError(f"yearly out of range: {v!r}")
+        return v
+
+    @model_validator(mode='after')
+    def _check_triggers(self):
+        triggers = ('next', 'last', 'weekly', 'monthly', 'yearly')
+        active = [t for t in triggers if getattr(self, t) is not None]
+        if len(active) != 1:
+            raise ValueError(
+                f"set exactly one trigger ({'/'.join(triggers)}); got {active or 'none'}"
+            )
+        if self.last is not None and self.freq is None:
+            raise ValueError("'last' requires 'freq'")
+        if self.freq is not None and self.last is None:
+            raise ValueError("'freq' requires 'last'")
+        return self
 
 def load_config(config_file: Path) -> dict:
     with open(config_file, 'r') as config:
@@ -115,9 +185,9 @@ def _freq_to_days(freq: str) -> float:
     unit, value = freq[-1], int(freq[:-1])
     return {'h': value / 24, 'd': value, 'w': value * 7, 'm': value * 30, 'y': value * 365}[unit]
 
-def calc_cooldown(reminder: dict) -> relativedelta:
-    if reminder.get('freq'):
-        days = _freq_to_days(reminder['freq'])
+def calc_cooldown(reminder: 'Reminder') -> relativedelta:
+    if reminder.freq:
+        days = _freq_to_days(reminder.freq)
         if days < 1:
             return relativedelta(hours=1)
         if days < 7:
@@ -125,17 +195,8 @@ def calc_cooldown(reminder: dict) -> relativedelta:
         if days < 30:
             return relativedelta(weeks=1)
         return relativedelta(months=1)
-    next_val = reminder.get('next')
-    if isinstance(next_val, datetime.datetime):
+    if isinstance(reminder.next, datetime.datetime):
         return relativedelta(hours=1)
-    if isinstance(next_val, str):
-        if 'T' in next_val:
-            return relativedelta(hours=1)
-        parts = next_val.split('-')
-        if len(parts) == 1:
-            return relativedelta(months=1)
-        if len(parts) == 2:
-            return relativedelta(weeks=1)
     return relativedelta(days=1)
 
 def _as_datetime(d) -> datetime.datetime:
@@ -143,13 +204,29 @@ def _as_datetime(d) -> datetime.datetime:
         return d
     return datetime.datetime(d.year, d.month, d.day)
 
+def _fmt_validation_error(e: ValidationError) -> str:
+    parts = []
+    for err in e.errors():
+        loc = '.'.join(str(p) for p in err['loc'])
+        parts.append(f"{loc}: {err['msg']}" if loc else err['msg'])
+    return '; '.join(parts)
+
 def read_reminders(file_path: str) -> list:
+    """Parse a reminder file into validated Reminders. A malformed entry is
+    warned about and skipped; only a malformed file (not a list) is fatal."""
     with open(file_path, 'r') as file:
-        reminders = yaml.safe_load(file)
-    if reminders is None:
+        raw = yaml.safe_load(file)
+    if raw is None:
         return []
-    if not isinstance(reminders, list):
+    if not isinstance(raw, list):
         raise yaml.YAMLError("expected a YAML list of reminders")
+    reminders = []
+    for entry in raw:
+        try:
+            reminders.append(Reminder.model_validate(entry))
+        except ValidationError as e:
+            label = entry.get('name') if isinstance(entry, dict) else entry
+            warn(f"skipping {label!r} in {file_path}: {_fmt_validation_error(e)}")
     return reminders
 
 def send_notification(summary: str, body: str) -> None:
@@ -158,19 +235,17 @@ def send_notification(summary: str, body: str) -> None:
 def _clamp_date(year: int, month: int, day: int) -> datetime.date:
     return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
 
-def _fixed_target(reminder: dict):
-    """Target date for fixed-schedule triggers (weekly/monthly/yearly), or None."""
-    if reminder.get('weekly'):
-        key = str(reminder['weekly']).strip().lower()
-        if key not in WEEKDAYS:
-            raise ValueError(f"unknown weekday: {reminder['weekly']!r}")
-        delta = (WEEKDAYS[key] - TODAY.weekday()) % 7
+def _fixed_target(reminder: 'Reminder'):
+    """Target date for fixed-schedule triggers (weekly/monthly/yearly), or None.
+    The model has already validated the weekday/yearly format and monthly range."""
+    if reminder.weekly:
+        delta = (WEEKDAYS[reminder.weekly] - TODAY.weekday()) % 7
         if delta >= 5:  # occurrence was 1-2 days ago, still within the late window
             delta -= 7
         return TODAY + datetime.timedelta(days=delta)
 
-    if reminder.get('monthly'):
-        day = int(reminder['monthly'])
+    if reminder.monthly is not None:
+        day = reminder.monthly
         target_date = _clamp_date(TODAY.year, TODAY.month, day)
         if TODAY > target_date + datetime.timedelta(days=7):
             next_m = TODAY.month % 12 + 1
@@ -178,8 +253,8 @@ def _fixed_target(reminder: dict):
             target_date = _clamp_date(next_y, next_m, day)
         return target_date
 
-    if reminder.get('yearly'):
-        month, day = map(int, str(reminder['yearly']).split('-'))
+    if reminder.yearly:
+        month, day = map(int, reminder.yearly.split('-'))
         target_date = _clamp_date(TODAY.year, month, day)
         if TODAY > target_date + datetime.timedelta(days=7):
             target_date = _clamp_date(TODAY.year + 1, month, day)
@@ -187,35 +262,31 @@ def _fixed_target(reminder: dict):
 
     return None
 
-def is_fixed_schedule(reminder: dict) -> bool:
-    return any(reminder.get(k) for k in ('weekly', 'monthly', 'yearly'))
+def is_fixed_schedule(reminder: 'Reminder') -> bool:
+    return any(getattr(reminder, k) is not None for k in ('weekly', 'monthly', 'yearly'))
 
-def get_trigger_date(reminder: dict):
+def get_trigger_date(reminder: 'Reminder'):
     target_date = _fixed_target(reminder)
     if target_date is not None:
         trigger_date = target_date
-        if reminder.get('early'):
-            trigger_date = target_date - parse_freq(reminder['early'])
+        if reminder.early:
+            trigger_date = target_date - parse_freq(reminder.early)
         return trigger_date, target_date
 
-    if reminder.get('next'):
-        next_date = reminder['next']
-    elif reminder.get('last'):
-        if not reminder.get('freq'):
-            raise ValueError("'last' requires 'freq'")
-        next_date = calc_next_date(reminder['last'], reminder['freq'])
+    if reminder.next is not None:
+        next_date = reminder.next
+    elif reminder.last is not None:  # model guarantees freq is present
+        next_date = calc_next_date(reminder.last, reminder.freq)
     else:
         return None, None
     trigger_date = next_date
-    if reminder.get('early'):
-        trigger_date = _as_datetime(next_date) - parse_freq(reminder['early'])
+    if reminder.early:
+        trigger_date = _as_datetime(next_date) - parse_freq(reminder.early)
     return trigger_date, next_date
 
-def check_reminder(reminder: dict, state: dict, seen: dict) -> None:
-    if not isinstance(reminder, dict) or not reminder.get('name'):
-        raise ValueError("entry has no 'name'")
-    name = reminder['name']
-    reminder_id = slugify(str(name))
+def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
+    name = reminder.name
+    reminder_id = slugify(name)
     if reminder_id in seen:
         warn(f"{seen[reminder_id]!r} and {name!r} share the id '{reminder_id}' and will share notification state")
     seen[reminder_id] = name
@@ -240,8 +311,8 @@ def check_reminder(reminder: dict, state: dict, seen: dict) -> None:
     late_tag = ' [LATE]' if is_late else ''
 
     summary = name
-    if reminder.get('desc'):
-        body = f"{reminder['desc']} [{next_date}]{late_tag}"
+    if reminder.desc:
+        body = f"{reminder.desc} [{next_date}]{late_tag}"
     else:
         body = f"{next_date}{late_tag}"
     send_notification(summary, body)
@@ -252,8 +323,7 @@ def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> No
         try:
             check_reminder(reminder, state, seen)
         except Exception as e:
-            label = reminder.get('name') if isinstance(reminder, dict) else reminder
-            warn(f"skipping {label!r} in {source}: {e}")
+            warn(f"skipping {reminder.name!r} in {source}: {e}")
 
 def report_file_error(path: str, error: Exception, state: dict) -> None:
     warn(f"cannot read {path}: {error}")
@@ -299,18 +369,15 @@ def print_summary(config: dict) -> None:
             continue
         for reminder in reminders:
             try:
-                if not isinstance(reminder, dict) or not reminder.get('name'):
-                    raise ValueError("entry has no 'name'")
                 trigger_date, next_date = get_trigger_date(reminder)
             except Exception as e:
-                label = reminder.get('name') if isinstance(reminder, dict) else reminder
-                warn(f"skipping {label!r} in {full_path}: {e}")
+                warn(f"skipping {reminder.name!r} in {full_path}: {e}")
                 continue
             if trigger_date is None:
                 continue
             entry = {
-                'name': reminder['name'],
-                'desc': reminder.get('desc', ''),
+                'name': reminder.name,
+                'desc': reminder.desc or '',
                 'trigger_date': _as_datetime(trigger_date),
                 'next_date': next_date,
             }
@@ -387,10 +454,10 @@ def bump_last(file_path: str, name: str, new_last: str) -> None:
         return
     sys.exit(f"reminders: could not locate {name!r} in {file_path}")
 
-def complete_reminder(reminder: dict, file_path: str) -> None:
-    name = reminder['name']
-    if reminder.get('freq'):
-        freq = str(reminder['freq']).strip()
+def complete_reminder(reminder: 'Reminder', file_path: str) -> None:
+    name = reminder.name
+    if reminder.freq:
+        freq = reminder.freq.strip()
         if freq.endswith('h'):
             new_last = NOW.strftime('%Y-%m-%dT%H:%M:%S')
             next_due = calc_next_date(NOW, freq)
@@ -405,15 +472,15 @@ def complete_reminder(reminder: dict, file_path: str) -> None:
     if next_date is None:
         sys.exit(f"reminders: {name!r} has no schedule to complete")
     state = load_state()
-    state[slugify(str(name))] = {'last_notified': NOW, 'target_date': str(next_date), 'done': True}
+    state[slugify(name)] = {'last_notified': NOW, 'target_date': str(next_date), 'done': True}
     save_state(state)
-    if reminder.get('next'):
+    if reminder.next is not None:
         print(f"{name}: silenced; remove the entry from {file_path} when convenient")
     else:
         print(f"{name}: done for {next_date}")
 
 def collect_reminders(config: dict) -> list:
-    """All (reminder, path) pairs that loaded cleanly."""
+    """All (reminder, path) pairs that loaded and validated cleanly."""
     found = []
     for path in config['paths']:
         full_path = os.path.expanduser(path)
@@ -423,14 +490,13 @@ def collect_reminders(config: dict) -> list:
             warn(f"cannot read {full_path}: {e}")
             continue
         for reminder in reminders:
-            if isinstance(reminder, dict) and reminder.get('name'):
-                found.append((reminder, full_path))
+            found.append((reminder, full_path))
     return found
 
 def mark_done(config: dict, query: str) -> None:
     slug = slugify(query)
     for reminder, path in collect_reminders(config):
-        if slugify(str(reminder['name'])) == slug:
+        if slugify(reminder.name) == slug:
             complete_reminder(reminder, path)
             return
     sys.exit(f"reminders: no reminder matching {query!r}")
@@ -442,7 +508,7 @@ def select_reminder(config: dict) -> tuple:
         try:
             trigger_date, next_date = get_trigger_date(reminder)
         except Exception as e:
-            warn(f"skipping {reminder['name']!r} in {path}: {e}")
+            warn(f"skipping {reminder.name!r} in {path}: {e}")
             continue
         candidates.append((reminder, path, trigger_date, next_date))
     if not candidates:
@@ -452,7 +518,7 @@ def select_reminder(config: dict) -> tuple:
     candidates.sort(key=lambda c: _as_datetime(c[2]) if c[2] is not None else far_future)
 
     console = Console()
-    has_desc = any(reminder.get('desc') for reminder, _, _, _ in candidates)
+    has_desc = any(reminder.desc for reminder, _, _, _ in candidates)
     table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
     table.add_column("idx", justify="right", style="dim")
     table.add_column("date", no_wrap=True)
@@ -465,9 +531,9 @@ def select_reminder(config: dict) -> tuple:
         else:
             color = 'red' if _as_datetime(trigger_date) <= NOW else 'white'
             date_cell = f"[{color}]{next_date}[/]"
-        row = [str(i), date_cell, str(reminder['name'])]
+        row = [str(i), date_cell, reminder.name]
         if has_desc:
-            row.append(reminder.get('desc', ''))
+            row.append(reminder.desc or '')
         table.add_row(*row)
     console.print(table)
 
