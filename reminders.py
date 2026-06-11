@@ -10,6 +10,7 @@ import os
 import re
 import json
 import argparse
+import calendar
 import unicodedata
 import yaml
 import subprocess
@@ -126,33 +127,27 @@ def read_reminders(file_path: str) -> list:
 def send_notification(summary: str, body: str) -> None:
     subprocess.run(['notify-send', summary, body])
 
-def _month_date(year: int, month: int, day: int) -> datetime.date:
-    while True:
-        try:
-            return datetime.date(year, month, day)
-        except ValueError:
-            month += 1
-            if month > 12:
-                month, year = 1, year + 1
+def _clamp_date(year: int, month: int, day: int) -> datetime.date:
+    return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
 
 def get_trigger_date(reminder: dict):
     if reminder.get('monthly'):
         day = int(reminder['monthly'])
-        target_date = _month_date(TODAY.year, TODAY.month, day)
+        target_date = _clamp_date(TODAY.year, TODAY.month, day)
         if TODAY > target_date + datetime.timedelta(days=7):
-            next_m = target_date.month % 12 + 1
-            next_y = target_date.year + (1 if target_date.month == 12 else 0)
-            target_date = _month_date(next_y, next_m, day)
+            next_m = TODAY.month % 12 + 1
+            next_y = TODAY.year + (1 if TODAY.month == 12 else 0)
+            target_date = _clamp_date(next_y, next_m, day)
         trigger_date = target_date
         if reminder.get('early'):
             trigger_date = target_date - parse_freq(reminder['early'])
         return trigger_date, target_date
 
     if reminder.get('yearly'):
-        month, day = map(int, reminder['yearly'].split('-'))
-        target_date = datetime.date(TODAY.year, month, day)
+        month, day = map(int, str(reminder['yearly']).split('-'))
+        target_date = _clamp_date(TODAY.year, month, day)
         if TODAY > target_date + datetime.timedelta(days=7):
-            target_date = datetime.date(TODAY.year + 1, month, day)
+            target_date = _clamp_date(TODAY.year + 1, month, day)
         trigger_date = target_date
         if reminder.get('early'):
             trigger_date = target_date - parse_freq(reminder['early'])
