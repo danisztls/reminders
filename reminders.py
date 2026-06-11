@@ -87,6 +87,7 @@ def load_state() -> dict:
             state[k] = {
                 'last_notified': datetime.datetime.fromisoformat(v['last_notified']),
                 'target_date': v['target_date'],
+                'done': v.get('done', False),
             }
     return state
 
@@ -94,7 +95,9 @@ def save_state(state: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with open(STATE_FILE, 'w') as f:
         json.dump(
-            {k: {'last_notified': v['last_notified'].isoformat(), 'target_date': v['target_date']}
+            {k: {'last_notified': v['last_notified'].isoformat(),
+                 'target_date': v['target_date'],
+                 'done': bool(v.get('done', False))}
              for k, v in state.items()},
             f,
         )
@@ -225,6 +228,8 @@ def check_reminder(reminder: dict, state: dict, seen: dict) -> None:
 
     entry = state.get(reminder_id)
     target_date = str(next_date)
+    if entry and entry.get('done') and entry['target_date'] == target_date:
+        return
     if is_fixed_schedule(reminder):
         if entry and entry['target_date'] == target_date:
             return
@@ -346,9 +351,90 @@ def print_summary(config: dict) -> None:
     make_table(soon, "yellow", "Soon")
     make_table(future, "white", "Future")
 
+def bump_last(file_path: str, name: str, new_last: str) -> None:
+    """Rewrite the `last:` line of the named entry in place, preserving the
+    rest of the file (comments, ordering, formatting) byte for byte."""
+    slug = slugify(str(name))
+    with open(file_path, 'r') as f:
+        lines = f.readlines()
+
+    starts = [i for i, line in enumerate(lines) if re.match(r'^-(\s|$)', line)]
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        try:
+            parsed = yaml.safe_load(''.join(lines[start:end]))
+        except yaml.YAMLError:
+            continue
+        if not (isinstance(parsed, list) and parsed and isinstance(parsed[0], dict)):
+            continue
+        if slugify(str(parsed[0].get('name', ''))) != slug:
+            continue
+
+        for i in range(start, end):
+            m = re.match(r'^(\s*(?:-\s+)?last:)', lines[i])
+            if m:
+                lines[i] = f"{m.group(1)} {new_last}\n"
+                break
+        else:
+            for i in range(start, end):
+                m = re.match(r'^(\s*)(?:-\s+)?name:', lines[i])
+                if m:
+                    indent = '  ' if re.match(r'^-\s', lines[i]) else m.group(1)
+                    lines[i + 1:i + 1] = [f"{indent}last: {new_last}\n"]
+                    break
+        with open(file_path, 'w') as f:
+            f.writelines(lines)
+        return
+    sys.exit(f"reminders: could not locate {name!r} in {file_path}")
+
+def complete_reminder(reminder: dict, file_path: str) -> None:
+    name = reminder['name']
+    if reminder.get('freq'):
+        freq = str(reminder['freq']).strip()
+        if freq.endswith('h'):
+            new_last = NOW.strftime('%Y-%m-%dT%H:%M:%S')
+            next_due = calc_next_date(NOW, freq)
+        else:
+            new_last = TODAY.isoformat()
+            next_due = calc_next_date(TODAY, freq)
+        bump_last(file_path, name, new_last)
+        print(f"{name}: last → {new_last} (next due {next_due})")
+        return
+
+    trigger_date, next_date = get_trigger_date(reminder)
+    if next_date is None:
+        sys.exit(f"reminders: {name!r} has no schedule to complete")
+    state = load_state()
+    state[slugify(str(name))] = {'last_notified': NOW, 'target_date': str(next_date), 'done': True}
+    save_state(state)
+    if reminder.get('next'):
+        print(f"{name}: silenced; remove the entry from {file_path} when convenient")
+    else:
+        print(f"{name}: done for {next_date}")
+
+def mark_done(config: dict, query: str) -> None:
+    slug = slugify(query)
+    for path in config['paths']:
+        full_path = os.path.expanduser(path)
+        try:
+            reminders = read_reminders(full_path)
+        except (OSError, yaml.YAMLError) as e:
+            warn(f"cannot read {full_path}: {e}")
+            continue
+        for reminder in reminders:
+            if not isinstance(reminder, dict) or not reminder.get('name'):
+                continue
+            if slugify(str(reminder['name'])) == slug:
+                complete_reminder(reminder, full_path)
+                return
+    sys.exit(f"reminders: no reminder matching {query!r}")
+
 def main():
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
     parser.add_argument('--summary', action='store_true', help="Pretty-print a summary of all reminders.")
+    subparsers = parser.add_subparsers(dest='command')
+    done_parser = subparsers.add_parser('done', help="Mark a reminder as completed (bumps its `last` to today).")
+    done_parser.add_argument('name', help="Reminder name (or its slug).")
     args = parser.parse_args()
 
     if not os.path.isfile(CONFIG_FILE):
@@ -360,6 +446,10 @@ def main():
         sys.exit(f"reminders: invalid config {CONFIG_FILE}: {e}")
     if not config or not config.get('paths'):
         sys.exit(f"reminders: no paths configured in {CONFIG_FILE}")
+
+    if args.command == 'done':
+        mark_done(config, args.name)
+        return
 
     if args.summary:
         print_summary(config)
