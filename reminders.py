@@ -8,7 +8,9 @@ __author__  = "Daniel Souza <me@posix.dev.br>"
 
 import os
 import re
+import sys
 import json
+import shutil
 import argparse
 import calendar
 import unicodedata
@@ -30,6 +32,12 @@ NOW = datetime.datetime.now()
 _DAY_NAMES = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
 WEEKDAYS |= {name[:3]: i for i, name in enumerate(_DAY_NAMES)}
+
+WARNINGS = []
+
+def warn(msg: str) -> None:
+    WARNINGS.append(msg)
+    print(f"reminders: {msg}", file=sys.stderr)
 
 def load_config() -> dict:
     with open(CONFIG_FILE, 'r') as config:
@@ -126,6 +134,10 @@ def _as_datetime(d) -> datetime.datetime:
 def read_reminders(file_path: str) -> list:
     with open(file_path, 'r') as file:
         reminders = yaml.safe_load(file)
+    if reminders is None:
+        return []
+    if not isinstance(reminders, list):
+        raise yaml.YAMLError("expected a YAML list of reminders")
     return reminders
 
 def send_notification(summary: str, body: str) -> None:
@@ -177,6 +189,8 @@ def get_trigger_date(reminder: dict):
     if reminder.get('next'):
         next_date = reminder['next']
     elif reminder.get('last'):
+        if not reminder.get('freq'):
+            raise ValueError("'last' requires 'freq'")
         next_date = calc_next_date(reminder['last'], reminder['freq'])
     else:
         return None, None
@@ -185,34 +199,53 @@ def get_trigger_date(reminder: dict):
         trigger_date = _as_datetime(next_date) - parse_freq(reminder['early'])
     return trigger_date, next_date
 
-def check_reminders(reminders: list, state: dict) -> None:
+def check_reminder(reminder: dict, state: dict) -> None:
+    if not isinstance(reminder, dict) or not reminder.get('name'):
+        raise ValueError("entry has no 'name'")
+    name = reminder['name']
+    reminder_id = slugify(str(name))
+
+    trigger_date, next_date = get_trigger_date(reminder)
+    if trigger_date is None:
+        return
+    if _as_datetime(trigger_date) > NOW:
+        return
+
+    entry = state.get(reminder_id)
+    target_date = str(next_date)
+    if is_fixed_schedule(reminder):
+        if entry and entry['target_date'] == target_date:
+            return
+    elif entry and entry['last_notified'] + calc_cooldown(reminder) > NOW:
+        return
+
+    is_late = entry and entry['target_date'] == target_date
+    late_tag = ' [LATE]' if is_late else ''
+
+    summary = name
+    if reminder.get('desc'):
+        body = f"{reminder['desc']} [{next_date}]{late_tag}"
+    else:
+        body = f"{next_date}{late_tag}"
+    send_notification(summary, body)
+    state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
+
+def check_reminders(reminders: list, state: dict, source: str) -> None:
     for reminder in reminders:
-        trigger_date, next_date = get_trigger_date(reminder)
-        if trigger_date is None:
-            continue
+        try:
+            check_reminder(reminder, state)
+        except Exception as e:
+            label = reminder.get('name') if isinstance(reminder, dict) else reminder
+            warn(f"skipping {label!r} in {source}: {e}")
 
-        if _as_datetime(trigger_date) <= NOW:
-            name = reminder['name']
-            reminder_id = slugify(name)
-            entry = state.get(reminder_id)
-            last_notified = entry['last_notified'] if entry else None
-            if is_fixed_schedule(reminder):
-                if entry and entry['target_date'] == str(next_date):
-                    continue
-            elif last_notified and last_notified + calc_cooldown(reminder) > NOW:
-                continue
-
-            target_date = str(next_date)
-            is_late = entry and entry['target_date'] == target_date
-            late_tag = ' [LATE]' if is_late else ''
-
-            summary = name
-            if reminder.get('desc'):
-                body = f"{reminder['desc']} [{next_date}]{late_tag}"
-            else:
-                body = f"{next_date}{late_tag}"
-            send_notification(summary, body)
-            state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
+def report_file_error(path: str, error: Exception, state: dict) -> None:
+    warn(f"cannot read {path}: {error}")
+    key = f"_error:{path}"
+    entry = state.get(key)
+    if entry and entry['last_notified'] + relativedelta(days=1) > NOW:
+        return
+    send_notification("Reminders: file error", f"{path}: {error}")
+    state[key] = {'last_notified': NOW, 'target_date': ''}
 
 def parse_freq(freq: str) -> relativedelta:
     freq_unit = freq[-1]
@@ -241,9 +274,21 @@ def print_summary(config: dict) -> None:
     late, soon, future = [], [], []
 
     for path in config['paths']:
-        reminders = read_reminders(os.path.expanduser(path))
+        full_path = os.path.expanduser(path)
+        try:
+            reminders = read_reminders(full_path)
+        except (OSError, yaml.YAMLError) as e:
+            warn(f"cannot read {full_path}: {e}")
+            continue
         for reminder in reminders:
-            trigger_date, next_date = get_trigger_date(reminder)
+            try:
+                if not isinstance(reminder, dict) or not reminder.get('name'):
+                    raise ValueError("entry has no 'name'")
+                trigger_date, next_date = get_trigger_date(reminder)
+            except Exception as e:
+                label = reminder.get('name') if isinstance(reminder, dict) else reminder
+                warn(f"skipping {label!r} in {full_path}: {e}")
+                continue
             if trigger_date is None:
                 continue
             entry = {
@@ -297,17 +342,30 @@ def main():
     if not os.path.isfile(CONFIG_FILE):
         create_config()
 
-    config = load_config()
+    try:
+        config = load_config()
+    except yaml.YAMLError as e:
+        sys.exit(f"reminders: invalid config {CONFIG_FILE}: {e}")
+    if not config or not config.get('paths'):
+        sys.exit(f"reminders: no paths configured in {CONFIG_FILE}")
 
     if args.summary:
         print_summary(config)
         return
 
+    if shutil.which('notify-send') is None:
+        sys.exit("reminders: notify-send not found (install libnotify)")
+
     state = load_state()
 
     for path in config['paths']:
-        reminders = read_reminders(os.path.expanduser(path))
-        check_reminders(reminders, state)
+        full_path = os.path.expanduser(path)
+        try:
+            reminders = read_reminders(full_path)
+        except (OSError, yaml.YAMLError) as e:
+            report_file_error(full_path, e, state)
+            continue
+        check_reminders(reminders, state, full_path)
 
     save_state(state)
 
