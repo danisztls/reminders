@@ -13,16 +13,19 @@ uv run reminders
 
 # Build and install (for local testing)
 uv pip install -e .
-```
 
-There are no tests in this project.
+# Run tests
+uv run pytest
+```
 
 ## Architecture
 
-Single-file Python CLI (`reminders.py`) that reads YAML reminder files and fires `notify-send` desktop notifications for overdue entries.
+Single-file Python CLI (`reminders.py`) that reads YAML reminder files and fires `notify-send` desktop notifications for overdue entries. Tests live in `tests/test_reminders.py` and freeze time by monkeypatching the module-level `TODAY`/`NOW`.
 
-**Flow:** `main()` loads `$XDG_CONFIG_HOME/reminders/config.yaml` (auto-created on first run), iterates over each path listed there, and for each reminder entry calls `check_reminders()`. An entry triggers a notification if its `next` date is past today, or if `last + freq` (computed via `calc_next_date`) is past today.
+**Flow:** `main()` loads `$XDG_CONFIG_HOME/reminders/config.yaml` (auto-created on first run, overridable with `--config`), iterates over each path listed there, and for each reminder entry calls `check_reminders()`. `get_trigger_date()` resolves an entry's trigger: a one-time `next` date, recurring `last + freq` (via `calc_next_date`), or a fixed schedule (`weekly`/`monthly`/`yearly`). Per-file and per-entry errors are warned about and skipped, never fatal; notification dedup state lives in `$XDG_DATA_HOME/reminders/state.json` and is pruned of stale entries on clean runs.
 
-**Frequency format:** string like `1d`, `2w`, `3m`, `1y` — parsed in `calc_next_date` using `dateutil.relativedelta`.
+**Subcommands:** `reminders done <name>` completes a reminder — for recurring entries it rewrites the `last:` line in place (`bump_last` preserves comments/formatting); for other types it marks the current occurrence done in state.
+
+**Frequency format:** string like `1d`, `2w`, `3m`, `1y` — parsed in `parse_freq` using `dateutil.relativedelta`. `reminders.template.yaml` is the source of truth for the reminder file format docs.
 
 **Packaging:** `pyproject.toml` with UV/hatchling; the `dist/arch/` submodule is the AUR package (`reminders-git`). The `reminders.service` and `reminders.timer` are systemd user units for running the tool hourly.

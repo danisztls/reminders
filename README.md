@@ -47,7 +47,7 @@ Each reminder file is a YAML list of entries. The annotated **[`reminders.templa
   next: 2026-06-15
 ```
 
-Every entry needs a `name` and exactly one trigger — `next` (one-time), `last` + `freq` (recurring), `yearly`, or `monthly` — plus optional `desc` and `early`. See the template for the full field reference and worked examples of each.
+Every entry needs a `name` and exactly one trigger — `next` (one-time), `last` + `freq` (recurring), `yearly`, `monthly`, or `weekly` — plus optional `desc` and `early`. See the template for the full field reference and worked examples of each.
 
 ## Usage
 
@@ -69,7 +69,21 @@ Pretty-prints all reminders grouped by status:
 
 Each group shows the due date, name, and description (if set), sorted by date.
 
-Reminders does not modify your files — after completing a task, update `last` or remove the entry manually.
+```sh
+reminders done "water the plants"
+```
+
+Marks a reminder as completed. For recurring reminders this rewrites the entry's `last:` line to today (preserving the rest of the file untouched); for one-time and fixed-schedule reminders it silences the current occurrence. Matching is case- and punctuation-insensitive.
+
+```sh
+reminders --config /path/to/config.yaml
+```
+
+Uses an alternate config file (works with all commands).
+
+The hourly check never modifies your reminder files — only `reminders done` edits them, and only the matched `last:` line.
+
+Malformed files or entries don't abort the run: they are skipped with a warning on stderr (visible in `journalctl`), and unreadable files additionally trigger a desktop notification at most once a day.
 
 ## Automation
 

@@ -15,12 +15,21 @@
 #                   after each completion. `last` may include a time.
 #   yearly          Annual on a fixed "MM-DD"; notifies up to 7 days late.
 #   monthly         Monthly on a fixed "DD"; notifies up to 7 days late.
+#   weekly          Weekly on a fixed day name ("mon" or "monday");
+#                   notifies up to 2 days late.
+#
+# Days that don't exist in a month clamp to its last day: monthly "31"
+# fires on Apr 30 / Feb 28, and yearly "02-29" fires on Feb 28 in common years.
 #
 # freq units: h (hour), d (day), w (week), m (month), y (year). E.g. 4h, 3d, 2w, 6m, 1y.
 #
 # Re-notification cadence (reminders is meant to run hourly): an overdue
 # reminder re-fires no more than once per its precision — hourly for timed
 # `next`/hourly freq, daily for a dated `next`, weekly/monthly for coarser ones.
+# Fixed-schedule reminders (weekly/monthly/yearly) notify once per occurrence.
+#
+# Completing: `reminders done <name>` bumps a recurring reminder's `last`
+# to today in place, or silences the current occurrence of other types.
 
 # One-time reminder: fires on a specific date.
 - name: "Dentist appointment"
@@ -67,3 +76,8 @@
 # Notifies up to 7 days after the date if missed. Supports `early`.
 - name: "Pay rent"
   monthly: "01"
+
+# Weekly reminder: fires once a week on a fixed day of the week.
+# Accepts full or three-letter day names. Notifies up to 2 days late. Supports `early`.
+- name: "Take out the trash"
+  weekly: "sunday"
