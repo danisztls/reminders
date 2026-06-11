@@ -27,6 +27,10 @@ STATE_FILE = DATA_DIR / "state.json"
 TODAY = datetime.date.today()
 NOW = datetime.datetime.now()
 
+_DAY_NAMES = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
+WEEKDAYS |= {name[:3]: i for i, name in enumerate(_DAY_NAMES)}
+
 def load_config() -> dict:
     with open(CONFIG_FILE, 'r') as config:
         return yaml.safe_load(config)
@@ -130,7 +134,17 @@ def send_notification(summary: str, body: str) -> None:
 def _clamp_date(year: int, month: int, day: int) -> datetime.date:
     return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
 
-def get_trigger_date(reminder: dict):
+def _fixed_target(reminder: dict):
+    """Target date for fixed-schedule triggers (weekly/monthly/yearly), or None."""
+    if reminder.get('weekly'):
+        key = str(reminder['weekly']).strip().lower()
+        if key not in WEEKDAYS:
+            raise ValueError(f"unknown weekday: {reminder['weekly']!r}")
+        delta = (WEEKDAYS[key] - TODAY.weekday()) % 7
+        if delta >= 5:  # occurrence was 1-2 days ago, still within the late window
+            delta -= 7
+        return TODAY + datetime.timedelta(days=delta)
+
     if reminder.get('monthly'):
         day = int(reminder['monthly'])
         target_date = _clamp_date(TODAY.year, TODAY.month, day)
@@ -138,16 +152,23 @@ def get_trigger_date(reminder: dict):
             next_m = TODAY.month % 12 + 1
             next_y = TODAY.year + (1 if TODAY.month == 12 else 0)
             target_date = _clamp_date(next_y, next_m, day)
-        trigger_date = target_date
-        if reminder.get('early'):
-            trigger_date = target_date - parse_freq(reminder['early'])
-        return trigger_date, target_date
+        return target_date
 
     if reminder.get('yearly'):
         month, day = map(int, str(reminder['yearly']).split('-'))
         target_date = _clamp_date(TODAY.year, month, day)
         if TODAY > target_date + datetime.timedelta(days=7):
             target_date = _clamp_date(TODAY.year + 1, month, day)
+        return target_date
+
+    return None
+
+def is_fixed_schedule(reminder: dict) -> bool:
+    return any(reminder.get(k) for k in ('weekly', 'monthly', 'yearly'))
+
+def get_trigger_date(reminder: dict):
+    target_date = _fixed_target(reminder)
+    if target_date is not None:
         trigger_date = target_date
         if reminder.get('early'):
             trigger_date = target_date - parse_freq(reminder['early'])
@@ -175,7 +196,7 @@ def check_reminders(reminders: list, state: dict) -> None:
             reminder_id = slugify(name)
             entry = state.get(reminder_id)
             last_notified = entry['last_notified'] if entry else None
-            if reminder.get('yearly') or reminder.get('monthly'):
+            if is_fixed_schedule(reminder):
                 if entry and entry['target_date'] == str(next_date):
                     continue
             elif last_notified and last_notified + calc_cooldown(reminder) > NOW:
