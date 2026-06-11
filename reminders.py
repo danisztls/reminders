@@ -412,8 +412,9 @@ def complete_reminder(reminder: dict, file_path: str) -> None:
     else:
         print(f"{name}: done for {next_date}")
 
-def mark_done(config: dict, query: str) -> None:
-    slug = slugify(query)
+def collect_reminders(config: dict) -> list:
+    """All (reminder, path) pairs that loaded cleanly."""
+    found = []
     for path in config['paths']:
         full_path = os.path.expanduser(path)
         try:
@@ -422,12 +423,65 @@ def mark_done(config: dict, query: str) -> None:
             warn(f"cannot read {full_path}: {e}")
             continue
         for reminder in reminders:
-            if not isinstance(reminder, dict) or not reminder.get('name'):
-                continue
-            if slugify(str(reminder['name'])) == slug:
-                complete_reminder(reminder, full_path)
-                return
+            if isinstance(reminder, dict) and reminder.get('name'):
+                found.append((reminder, full_path))
+    return found
+
+def mark_done(config: dict, query: str) -> None:
+    slug = slugify(query)
+    for reminder, path in collect_reminders(config):
+        if slugify(str(reminder['name'])) == slug:
+            complete_reminder(reminder, path)
+            return
     sys.exit(f"reminders: no reminder matching {query!r}")
+
+def select_reminder(config: dict) -> tuple:
+    """Pick a reminder interactively from a numbered menu, soonest first."""
+    candidates = []
+    for reminder, path in collect_reminders(config):
+        try:
+            trigger_date, next_date = get_trigger_date(reminder)
+        except Exception as e:
+            warn(f"skipping {reminder['name']!r} in {path}: {e}")
+            continue
+        candidates.append((reminder, path, trigger_date, next_date))
+    if not candidates:
+        sys.exit("reminders: no reminders found")
+
+    far_future = datetime.datetime.max
+    candidates.sort(key=lambda c: _as_datetime(c[2]) if c[2] is not None else far_future)
+
+    console = Console()
+    has_desc = any(reminder.get('desc') for reminder, _, _, _ in candidates)
+    table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
+    table.add_column("idx", justify="right", style="dim")
+    table.add_column("date", no_wrap=True)
+    table.add_column("name", style="bold")
+    if has_desc:
+        table.add_column("desc", style="dim")
+    for i, (reminder, _, trigger_date, next_date) in enumerate(candidates, 1):
+        if trigger_date is None:
+            date_cell = ""
+        else:
+            color = 'red' if _as_datetime(trigger_date) <= NOW else 'white'
+            date_cell = f"[{color}]{next_date}[/]"
+        row = [str(i), date_cell, str(reminder['name'])]
+        if has_desc:
+            row.append(reminder.get('desc', ''))
+        table.add_row(*row)
+    console.print(table)
+
+    try:
+        choice = input(f"mark done [1-{len(candidates)}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(1)
+    if not choice:
+        sys.exit(1)
+    if not choice.isdigit() or not 1 <= int(choice) <= len(candidates):
+        sys.exit(f"reminders: invalid selection: {choice!r}")
+    reminder, path, _, _ = candidates[int(choice) - 1]
+    return reminder, path
 
 def main():
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
@@ -435,7 +489,7 @@ def main():
     parser.add_argument('--config', metavar='PATH', help="Use an alternate config file.")
     subparsers = parser.add_subparsers(dest='command')
     done_parser = subparsers.add_parser('done', help="Mark a reminder as completed (bumps its `last` to today).")
-    done_parser.add_argument('name', help="Reminder name (or its slug).")
+    done_parser.add_argument('name', nargs='?', help="Reminder name (or its slug); omit to pick from a menu.")
     args = parser.parse_args()
 
     config_file = Path(args.config).expanduser() if args.config else CONFIG_FILE
@@ -452,7 +506,11 @@ def main():
         sys.exit(f"reminders: no paths configured in {config_file}")
 
     if args.command == 'done':
-        mark_done(config, args.name)
+        if args.name:
+            mark_done(config, args.name)
+        else:
+            reminder, path = select_reminder(config)
+            complete_reminder(reminder, path)
         return
 
     if args.summary:

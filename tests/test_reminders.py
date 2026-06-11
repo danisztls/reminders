@@ -359,3 +359,76 @@ def test_mark_done_unknown_exits(monkeypatch, tmp_path):
     path.write_text(SAMPLE)
     with pytest.raises(SystemExit):
         r.mark_done({'paths': [str(path)]}, 'nope')
+
+
+# --- selection menu ---
+
+MENU_SAMPLE = '''\
+- name: "Far future"
+  next: 2026-12-25
+
+- name: "Overdue"
+  next: 2026-06-01
+
+- desc: "nameless, skipped"
+
+- name: "Soonish"
+  next: 2026-06-14
+'''
+
+
+def test_collect_reminders_skips_bad(tmp_path):
+    good = tmp_path / 'good.yaml'
+    good.write_text(MENU_SAMPLE)
+    bad = tmp_path / 'bad.yaml'
+    bad.write_text('key: not a list')
+    found = r.collect_reminders({'paths': [str(good), str(bad), str(tmp_path / 'missing.yaml')]})
+    assert [rem['name'] for rem, _ in found] == ['Far future', 'Overdue', 'Soonish']
+    assert len(r.WARNINGS) == 2
+
+
+def test_select_reminder_sorts_soonest_first(monkeypatch, tmp_path, capsys):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(MENU_SAMPLE)
+    monkeypatch.setattr('builtins.input', lambda prompt='': '1')
+    reminder, source = r.select_reminder({'paths': [str(path)]})
+    assert reminder['name'] == 'Overdue'
+    assert source == str(path)
+    out = capsys.readouterr().out
+    assert out.index('Overdue') < out.index('Soonish') < out.index('Far future')
+
+
+def test_select_reminder_picks_by_number(monkeypatch, tmp_path):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(MENU_SAMPLE)
+    monkeypatch.setattr('builtins.input', lambda prompt='': '3')
+    reminder, _ = r.select_reminder({'paths': [str(path)]})
+    assert reminder['name'] == 'Far future'
+
+
+@pytest.mark.parametrize('choice', ['0', '4', 'x'])
+def test_select_reminder_rejects_invalid(monkeypatch, tmp_path, choice):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(MENU_SAMPLE)
+    monkeypatch.setattr('builtins.input', lambda prompt='': choice)
+    with pytest.raises(SystemExit):
+        r.select_reminder({'paths': [str(path)]})
+
+
+def test_select_reminder_empty_input_aborts(monkeypatch, tmp_path):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(MENU_SAMPLE)
+    monkeypatch.setattr('builtins.input', lambda prompt='': '')
+    with pytest.raises(SystemExit):
+        r.select_reminder({'paths': [str(path)]})
+
+
+def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
+    path = tmp_path / 'empty.yaml'
+    path.write_text('')
+    with pytest.raises(SystemExit):
+        r.select_reminder({'paths': [str(path)]})

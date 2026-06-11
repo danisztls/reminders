@@ -24,7 +24,7 @@ Single-file Python CLI (`reminders.py`) that reads YAML reminder files and fires
 
 **Flow:** `main()` loads `$XDG_CONFIG_HOME/reminders/config.yaml` (auto-created on first run, overridable with `--config`), iterates over each path listed there, and for each reminder entry calls `check_reminders()`. `get_trigger_date()` resolves an entry's trigger: a one-time `next` date, recurring `last + freq` (via `calc_next_date`), or a fixed schedule (`weekly`/`monthly`/`yearly`). Per-file and per-entry errors are warned about and skipped, never fatal; notification dedup state lives in `$XDG_DATA_HOME/reminders/state.json` and is pruned of stale entries on clean runs.
 
-**Subcommands:** `reminders done <name>` completes a reminder — for recurring entries it rewrites the `last:` line in place (`bump_last` preserves comments/formatting); for other types it marks the current occurrence done in state.
+**Subcommands:** `reminders done [name]` completes a reminder — for recurring entries it rewrites the `last:` line in place (`bump_last` preserves comments/formatting); for other types it marks the current occurrence done in state. Without a name, `select_reminder` shows a numbered menu sorted soonest-first.
 
 **Frequency format:** string like `1d`, `2w`, `3m`, `1y` — parsed in `parse_freq` using `dateutil.relativedelta`. `reminders.template.yaml` is the source of truth for the reminder file format docs.
 

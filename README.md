@@ -73,7 +73,7 @@ Each group shows the due date, name, and description (if set), sorted by date.
 reminders done "water the plants"
 ```
 
-Marks a reminder as completed. For recurring reminders this rewrites the entry's `last:` line to today (preserving the rest of the file untouched); for one-time and fixed-schedule reminders it silences the current occurrence. Matching is case- and punctuation-insensitive.
+Marks a reminder as completed. For recurring reminders this rewrites the entry's `last:` line to today (preserving the rest of the file untouched); for one-time and fixed-schedule reminders it silences the current occurrence. Matching is case- and punctuation-insensitive. Run `reminders done` without a name to pick from a numbered menu of all reminders, sorted soonest-first.
 
 ```sh
 reminders --config /path/to/config.yaml

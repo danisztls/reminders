@@ -30,6 +30,7 @@
 #
 # Completing: `reminders done <name>` bumps a recurring reminder's `last`
 # to today in place, or silences the current occurrence of other types.
+# Omit the name to pick from a menu.
 
 # One-time reminder: fires on a specific date.
 - name: "Dentist appointment"
