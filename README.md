@@ -4,17 +4,11 @@ A minimal CLI that fires desktop notifications for YAML-defined reminders. No ap
 
 ## Installation
 
-**pip / pipx** (recommended):
+**pipx / pip** (from source):
 
 ```sh
-pipx install reminders
+pipx install git+https://github.com/danisztls/reminders
 # or
-pip install reminders
-```
-
-**From source:**
-
-```sh
 pip install git+https://github.com/danisztls/reminders
 ```
 
