@@ -1,4 +1,26 @@
 # Reminders template — copy to a path listed in config.yaml
+#
+# This file is the reference for every reminder field. Each entry is a YAML
+# mapping in a list. A reminder needs a `name` and exactly one trigger.
+#
+# Fields:
+#   name     (required)  Notification title.
+#   desc     (optional)  Notification body text.
+#   early    (optional)  Fire this long before the due date (same format as freq).
+#
+# Triggers — set exactly one:
+#   next            One-time. A date (YYYY-MM-DD) or a date-time
+#                   (YYYY-MM-DDThh:mm:ss) to fire on.
+#   last + freq     Recurring. Fires once last + freq is past; bump `last`
+#                   after each completion. `last` may include a time.
+#   yearly          Annual on a fixed "MM-DD"; notifies up to 7 days late.
+#   monthly         Monthly on a fixed "DD"; notifies up to 7 days late.
+#
+# freq units: h (hour), d (day), w (week), m (month), y (year). E.g. 4h, 3d, 2w, 6m, 1y.
+#
+# Re-notification cadence (reminders is meant to run hourly): an overdue
+# reminder re-fires no more than once per its precision — hourly for timed
+# `next`/hourly freq, daily for a dated `next`, weekly/monthly for coarser ones.
 
 # One-time reminder: fires on a specific date.
 - name: "Dentist appointment"
@@ -11,11 +33,23 @@
   next: 2026-07-01
   early: 3d
 
+# One-time reminder at a specific time of day: add a time to `next`.
+# A dated reminder re-notifies at most daily; a timed one re-notifies hourly.
+- name: "Join standup call"
+  desc: "Daily sync link in the calendar invite."
+  next: 2026-06-15T09:00:00
+
 # Recurring reminder: fires when last + freq is past today.
 # Update `last` to today's date each time you complete it.
 - name: "Water the plants"
   last: 2026-04-28
   freq: 1w
+
+# Recurring reminder with an hourly frequency: use the `h` unit.
+# Pair with a timed `last` (date + time) so it advances within the day.
+- name: "Stretch break"
+  last: 2026-06-10T08:00:00
+  freq: 4h
 
 # Recurring reminder with description and early notification.
 - name: "Back up hard drive"
@@ -33,6 +67,3 @@
 # Notifies up to 7 days after the date if missed. Supports `early`.
 - name: "Pay rent"
   monthly: "01"
-
-# freq units: d (day), w (week), m (month), y (year)
-# Examples: 3d, 2w, 6m, 1y
