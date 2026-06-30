@@ -184,6 +184,45 @@ def test_no_trigger_raises():
         r.Reminder(name='x')
 
 
+# --- day_start ---
+
+def test_as_datetime_uses_day_start(monkeypatch):
+    monkeypatch.setattr(r, 'DAY_START', 6)
+    assert r._as_datetime(datetime.date(2026, 7, 1)) == datetime.datetime(2026, 7, 1, 6)
+    # an explicit datetime passes through untouched, ignoring DAY_START
+    dt = datetime.datetime(2026, 7, 1, 0, 0)
+    assert r._as_datetime(dt) == dt
+
+
+def test_date_only_waits_for_day_start(monkeypatch, notifications):
+    monkeypatch.setattr(r, 'DAY_START', 6)
+    freeze(monkeypatch, datetime.date(2026, 7, 1), hour=1)  # past midnight, before 06:00
+    r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 7, 1))], {}, {}, 'test')
+    assert notifications == []
+
+
+def test_date_only_fires_after_day_start(monkeypatch, notifications):
+    monkeypatch.setattr(r, 'DAY_START', 6)
+    freeze(monkeypatch, datetime.date(2026, 7, 1), hour=7)  # day has really begun
+    r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 7, 1))], {}, {}, 'test')
+    assert notifications == [('X', '2026-07-01')]
+
+
+def test_timed_next_bypasses_day_start(monkeypatch, notifications):
+    monkeypatch.setattr(r, 'DAY_START', 6)
+    freeze(monkeypatch, datetime.date(2026, 7, 1), hour=1)
+    r.check_reminders([r.Reminder(name='X', next=datetime.datetime(2026, 7, 1, 0, 0))], {}, {}, 'test')
+    assert notifications == [('X', '2026-07-01 00:00:00')]
+
+
+def test_early_composes_with_day_start(monkeypatch):
+    monkeypatch.setattr(r, 'DAY_START', 6)
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    trigger, target = r.get_trigger_date(r.Reminder(name='X', next=datetime.date(2026, 7, 1), early='3d'))
+    assert trigger == datetime.datetime(2026, 6, 28, 6)
+    assert target == datetime.date(2026, 7, 1)
+
+
 # --- check_reminders ---
 
 def test_overdue_fires_and_sets_state(monkeypatch, notifications):

@@ -37,6 +37,18 @@ paths:
   - "~/notes/reminders.yaml"
 ```
 
+### `day_start`
+
+By default a whole-day reminder (a bare date like `next: 2026-07-01`, with no time) becomes due at midnight, so you get pinged about "tomorrow's" tasks the moment the clock rolls over — often while you're still up and heading to bed. Set `day_start` to the hour (0–23) at which a new day should really begin, and whole-day reminders wait until then:
+
+```yaml
+paths:
+  - "~/.config/reminders/reminders.yaml"
+day_start: 6 # whole-day reminders hold until 06:00
+```
+
+This only affects bare dates. A reminder with an explicit time (`next: 2026-07-01T01:30`) or an hourly `freq` still fires exactly when scheduled, so add a time to `next` if you want a specific whole-day item to ignore `day_start`. The default is `0` (midnight), which preserves the old behavior.
+
 ## Reminder format
 
 Each reminder file is a YAML list of entries. The annotated **[`reminders.template.yaml`](reminders.template.yaml)** is the complete reference for every field, format, and option — copy it as a starting point. A minimal entry:

@@ -29,6 +29,7 @@ DATA_DIR = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"), "remin
 STATE_FILE = DATA_DIR / "state.json"
 TODAY = datetime.date.today()
 NOW = datetime.datetime.now()
+DAY_START = 0  # hour 0-23 a bare date counts as the start of its day; 0 = midnight
 
 _DAY_NAMES = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
@@ -141,6 +142,10 @@ def create_config(config_file: Path) -> None:
     default_config = f'''
 paths:
   - \"{reminders_file}"
+
+# Hour (0-23) a bare date counts as the start of its day; whole-day reminders
+# wait until then instead of firing at midnight. Add a time to `next` to bypass.
+# day_start: 6
     '''
 
     with open(config_file, 'w') as f:
@@ -220,7 +225,7 @@ def calc_cooldown(reminder: 'Reminder') -> relativedelta:
 def _as_datetime(d) -> datetime.datetime:
     if isinstance(d, datetime.datetime):
         return d
-    return datetime.datetime(d.year, d.month, d.day)
+    return datetime.datetime(d.year, d.month, d.day, DAY_START)
 
 def _fmt_validation_error(e: ValidationError) -> str:
     parts = []
@@ -568,6 +573,7 @@ def select_reminder(config: dict) -> tuple:
     return reminder, path
 
 def main():
+    global DAY_START
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
     parser.add_argument('--summary', action='store_true', help="Pretty-print a summary of all reminders.")
     parser.add_argument('--config', metavar='PATH', help="Use an alternate config file.")
@@ -588,6 +594,11 @@ def main():
         fatal(f"invalid config {config_file}: {e}")
     if not config or not config.get('paths'):
         fatal(f"no paths configured in {config_file}")
+
+    day_start = config.get('day_start', 0) or 0  # treat `day_start:` (null) as 0
+    if isinstance(day_start, bool) or not isinstance(day_start, int) or not 0 <= day_start <= 23:
+        fatal(f"day_start must be an integer hour 0-23, got {day_start!r}")
+    DAY_START = day_start
 
     if args.command == 'done':
         if args.name:
