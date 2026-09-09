@@ -2,6 +2,14 @@
 
 A minimal CLI that fires desktop notifications for YAML-defined reminders. No app, no UI — just files and `notify-send`.
 
+Your reminders are plain YAML files you own: keep them in a dotfiles repo, edit them in your editor, diff them in git. A systemd timer runs the check hourly and `notify-send` does the rest.
+
+- **One-time, recurring and fixed-schedule triggers** — a date, a `last` + `freq` interval, or a fixed `weekly`/`monthly`/`yearly` slot.
+- **Early notifications** — get pinged a configurable while before the due date.
+- **No nagging** — an overdue reminder re-fires at most once per its own precision, and `reminders done` bumps or silences it.
+- **`--summary`** — a colored overview of everything late, soon and upcoming.
+- **Fails soft** — a bad entry is skipped with a warning, never taking the run down with it.
+
 ## Installation
 
 **pipx / pip** (from source):
@@ -95,6 +103,8 @@ Uses an alternate config file (works with all commands).
 
 The hourly check never modifies your reminder files — only `reminders done` edits them, and only the matched `last:` line.
 
+Notification state (which occurrences have already been announced) lives in `$XDG_DATA_HOME/reminders/state.json` and is pruned of stale entries automatically. Deleting it is harmless — it only means already-notified reminders may notify once more.
+
 Malformed files or entries don't abort the run: they are skipped with a warning on stderr (visible in `journalctl`), and unreadable files additionally trigger a desktop notification at most once a day.
 
 ## Automation
@@ -116,5 +126,20 @@ journalctl --user -u reminders.service
 
 ## Requirements
 
+- Linux or BSD with a running notification daemon (Dunst, Mako, GNOME/KDE's built-in, …)
 - `notify-send` (provided by `libnotify` on most distros)
 - Python 3.11+
+
+## Development
+
+```sh
+uv sync          # install dependencies
+uv run reminders # run from the checkout
+uv run pytest    # run the test suite
+```
+
+The whole tool is a single file, `reminders.py`.
+
+## License
+
+GPLv3 — see [LICENSE](LICENSE).
