@@ -309,7 +309,7 @@ def read_reminders(file_path: str) -> list:
     return reminders
 
 def send_notification(title: str, body: str | None = None, *, due=None, late: bool = False,
-                      key: str | None = None, level: str = 'info', priority: int | None = None,
+                      key: str | None = None, level: str | None = None, priority: int | None = None,
                       link: str | None = None, tags: dict | list | None = None,
                       ask_done: bool = False) -> None:
     """Deliver one notification: to the inbox when configured, else notify-send.
@@ -400,14 +400,17 @@ def _cut_bytes(text: str, limit: int) -> str:
         return text
     return encoded[:limit - 3].decode(errors='ignore') + '…'
 
+# The inbox's level for a late notice: its own word, in the warning tone. An on-time one has none.
+LATE_LEVEL = {'name': 'late', 'tone': 'warning', 'icon': 'clock-alert'}
+
 def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None,
-                   late: bool = False, key: str | None = None, level: str = 'info',
+                   late: bool = False, key: str | None = None, level: str | dict | None = None,
                    priority: int | None = None, link: str | None = None,
                    tags: dict | list | None = None, feedback: bool = False) -> dict:
     envelope = {
         'title': title if len(title) <= 250 else title[:249] + '…',
         'body': _cut_bytes(body, 32 * 1024) if body else None,
-        'level': 'warning' if late and level == 'info' else level,
+        'level': LATE_LEVEL if late and level is None else level,
         'priority': priority or inbox.get('priority'),
         'tags': tags or None,
         'links': [{'url': link}] if link else None,

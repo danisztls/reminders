@@ -630,7 +630,7 @@ def test_reminder_posts_to_inbox(monkeypatch, posts, notifications):
     assert post['url'] == 'https://inbox.example/reminders'
     assert post['auth'] == 'Bearer inb_test'
     assert post['envelope'] == {
-        'title': 'Dentist', 'body': 'Call first', 'level': 'info',
+        'title': 'Dentist', 'body': 'Call first',
         'tags': {'state': ['due'], 'schedule': ['once']},
         'key': r.occurrence_key('dentist', datetime.date(2026, 6, 10)),
         'meta': {'due': '2026-06-10'},
@@ -644,7 +644,7 @@ def test_late_refire_is_a_warning_with_the_same_key(monkeypatch, posts):
                          'target_date': '2026-06-10', 'done': False}}
     r.check_reminders([r.Reminder(name='Dentist', next=datetime.date(2026, 6, 10))], state, {}, 'test')
     envelope = posts[0]['envelope']
-    assert envelope['level'] == 'warning'
+    assert envelope['level'] == {'name': 'late', 'tone': 'warning', 'icon': 'clock-alert'}
     assert envelope['meta'] == {'due': '2026-06-10', 'late': True}
     assert envelope['key'] == r.occurrence_key('dentist', datetime.date(2026, 6, 10))
     assert envelope['tags']['state'] == ['late']
@@ -1066,7 +1066,7 @@ def test_a_delivered_notice_is_not_sent_again(monkeypatch, tmp_path, posts, utc)
     # A day after the inbox delivered it, it is re-notified as late, as before.
     freeze(monkeypatch, datetime.date(2026, 6, 16), hour=1)
     run(monkeypatch, tmp_path, {'a.yaml': RENT})
-    assert [p['envelope']['level'] for p in posts] == ['warning']
+    assert [p['envelope']['level']['name'] for p in posts] == ['late']
 
 
 def test_a_done_occurrence_is_cancelled(monkeypatch, tmp_path, posts, utc):
