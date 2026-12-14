@@ -16,6 +16,7 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(r, 'DATA_DIR', tmp_path / 'data')
     monkeypatch.setattr(r, 'STATE_FILE', tmp_path / 'data' / 'state.json')
     monkeypatch.setattr(r, 'INBOX', None)
+    monkeypatch.setattr(r, 'SCHEDULED', {})
 
 
 def freeze(monkeypatch, today: datetime.date, hour: int = 12):
@@ -526,7 +527,7 @@ def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
 # --- inbox ---
 
 INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders',
-         'error_channel': 'reminders', 'priority': None, 'feedback': True}
+         'error_channel': 'reminders', 'priority': None, 'feedback': True, 'schedule': True}
 
 
 class FakeResponse:
@@ -545,11 +546,12 @@ class FakeResponse:
 
 class Posts(list):
     """POSTs to the fake inbox; `pages` are its answers to GET /feedback, in turn,
-    and `reads` the URLs those GETs asked for."""
+    `reads` the URLs those GETs asked for, and `deletes` the URLs of DELETEs."""
     def __init__(self):
         super().__init__()
         self.pages = []
         self.reads = []
+        self.deletes = []
 
 
 @pytest.fixture
@@ -561,6 +563,9 @@ def posts(monkeypatch):
         if request.get_method() == 'GET':
             sent.reads.append(request.full_url)
             return FakeResponse(sent.pages.pop(0) if sent.pages else {'feedback': [], 'more': False})
+        if request.get_method() == 'DELETE':
+            sent.deletes.append(request.full_url)
+            return FakeResponse({'cancelled': 1})
         sent.append({'url': request.full_url, 'auth': request.get_header('Authorization'),
                      'envelope': json.loads(request.data)})
         return FakeResponse({'id': '01x', 'channel': 'reminders'})
@@ -589,7 +594,7 @@ def test_load_inbox_defaults_and_env(monkeypatch):
     monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
     assert r.load_inbox({'inbox': {}}) == {
         'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders',
-        'error_channel': 'reminders', 'priority': None, 'feedback': True}
+        'error_channel': 'reminders', 'priority': None, 'feedback': True, 'schedule': True}
 
 
 def test_load_inbox_config_beats_env(monkeypatch):
@@ -934,3 +939,174 @@ def test_bump_last_missing_entry_raises(tmp_path):
     path.write_text(SAMPLE)
     with pytest.raises(LookupError):
         r.bump_last(str(path), 'nope', '2026-06-11')
+
+
+# --- scheduling in the inbox ---
+
+def run(monkeypatch, tmp_path, files: dict, day_start: int = 0, **inbox):
+    """One hourly run of main() over `files` (name -> YAML, None to leave the
+    file as it is), posting to the fake inbox."""
+    paths = []
+    for name, text in files.items():
+        path = tmp_path / name
+        if text is not None:
+            path.write_text(text)
+        paths.append(str(path))
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump({'paths': paths, 'day_start': day_start, 'inbox': {
+        'url': 'https://inbox.example', 'token': 'inb_test', **inbox}}))
+    monkeypatch.setattr(r.sys, 'argv', ['reminders', '--config', str(config)])
+    monkeypatch.setattr(r, 'WARNINGS', [])
+    r.main()
+
+
+RENT = '- name: "Pay rent"\n  desc: "Transfer"\n  next: 2026-06-15\n'
+PLANTS = '- name: "Water plants"\n  last: 2026-06-10\n  freq: 1w\n'
+
+
+def scheduled(posts):
+    return [(p['url'], p['envelope']['key'], p['envelope'].get('deliver')) for p in posts]
+
+
+def test_upcoming_notices_are_scheduled_once(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + PLANTS}, priority=4)
+    rent = r.occurrence_key('pay-rent', datetime.date(2026, 6, 15))
+    plants = r.occurrence_key('water-plants', datetime.date(2026, 6, 17))
+    assert scheduled(posts) == [
+        ('https://inbox.example/reminders', rent, '2026-06-15T00:00:00Z'),
+        ('https://inbox.example/reminders', plants, '2026-06-17T00:00:00Z'),
+    ]
+    # The envelope a run at that time would post, plus deliver.
+    envelope = posts[0]['envelope']
+    assert envelope['title'] == 'Pay rent' and envelope['body'] == 'Transfer'
+    assert envelope['priority'] == 4 and envelope['feedback'] == {'choices': ['done']}
+    assert envelope['tags'] == {'state': ['due'], 'schedule': ['once']}
+
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + PLANTS}, priority=4)
+    assert posts == [] and posts.deletes == []
+
+
+def test_an_early_notice_is_scheduled_at_its_trigger(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + '  early: 2d\n'}, day_start=8)
+    envelope = posts[0]['envelope']
+    assert envelope['deliver'] == '2026-06-13T08:00:00Z'
+    assert envelope['tags']['state'] == ['early'] and envelope['priority'] == 2
+
+
+def test_an_edit_replaces_and_a_new_date_moves_it(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    old = posts[0]['envelope']['key']
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': RENT.replace('Transfer', 'Transfer to Ana')})
+    assert [p['envelope']['key'] for p in posts] == [old] and posts.deletes == []
+    assert posts[0]['envelope']['body'] == 'Transfer to Ana'
+
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': RENT.replace('06-15', '06-20')})
+    assert posts.deletes == [f'https://inbox.example/reminders?key={old}']
+    assert scheduled(posts) == [('https://inbox.example/reminders',
+                                 r.occurrence_key('pay-rent', datetime.date(2026, 6, 20)),
+                                 '2026-06-20T00:00:00Z')]
+
+
+def test_a_deleted_reminder_is_cancelled(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + PLANTS})
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': PLANTS})
+    key = r.occurrence_key('pay-rent', datetime.date(2026, 6, 15))
+    assert posts == [] and posts.deletes == [f'https://inbox.example/reminders?key={key}']
+    assert list(r.load_scheduled()) == [r.occurrence_key('water-plants', datetime.date(2026, 6, 17))]
+
+
+def test_a_removed_path_is_cancelled(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT, 'b.yaml': PLANTS})
+    run(monkeypatch, tmp_path, {'b.yaml': PLANTS})
+    assert len(posts.deletes) == 1 and 'reminder-' in posts.deletes[0]
+
+
+@pytest.mark.parametrize('broken', [
+    None,  # the file is gone
+    'not: [a list',  # half-saved YAML
+    RENT.replace('next: 2026-06-15', 'next: someday') + PLANTS,  # the entry no longer validates
+])
+def test_nothing_is_cancelled_from_a_file_that_did_not_read_cleanly(monkeypatch, tmp_path, posts, utc,
+                                                                   broken):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + PLANTS})
+    if broken is None:
+        (tmp_path / 'a.yaml').unlink()
+    try:
+        run(monkeypatch, tmp_path, {'a.yaml': broken})
+    except SystemExit:
+        pass
+    assert posts.deletes == []
+    assert len(r.load_scheduled()) == 2
+
+
+def test_a_delivered_notice_is_not_sent_again(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    del posts[:]
+    freeze(monkeypatch, datetime.date(2026, 6, 15), hour=9)  # the laptop was off at midnight
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    assert posts == [] and posts.deletes == []
+    assert r.load_state()['pay-rent']['last_notified'] == datetime.datetime(2026, 6, 15, 0, 0)
+    assert r.load_scheduled() == {}
+    # A day after the inbox delivered it, it is re-notified as late, as before.
+    freeze(monkeypatch, datetime.date(2026, 6, 16), hour=1)
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    assert [p['envelope']['level'] for p in posts] == ['warning']
+
+
+def test_a_done_occurrence_is_cancelled(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    path = tmp_path / 'a.yaml'
+    run(monkeypatch, tmp_path, {'a.yaml': PLANTS})
+    old = posts[0]['envelope']['key']
+    del posts[:]
+    r.apply_done(r.read_reminders(str(path))[0], str(path), r.NOW, {})  # last: 2026-06-12
+    run(monkeypatch, tmp_path, {'a.yaml': None})
+    assert posts.deletes == [f'https://inbox.example/reminders?key={old}']
+    assert posts[0]['envelope']['deliver'] == '2026-06-19T00:00:00Z'
+
+
+def test_scheduling_is_spread_over_runs(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    many = ''.join(f'- name: "R{i}"\n  next: 2026-07-{i + 1:02d}\n' for i in range(31))
+    run(monkeypatch, tmp_path, {'a.yaml': many})
+    assert len(posts) == r.SCHEDULE_PER_RUN
+    assert posts[0]['envelope']['title'] == 'R0'  # soonest first
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': many})
+    assert [p['envelope']['title'] for p in posts] == ['R30']
+
+
+def test_nothing_beyond_the_horizon_is_scheduled(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': '- name: "Far"\n  next: 2027-07-01\n'})
+    assert posts == []
+
+
+def test_turning_scheduling_off_cancels_what_waits(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    del posts[:]
+    run(monkeypatch, tmp_path, {'a.yaml': RENT}, schedule=False)
+    assert posts == [] and len(posts.deletes) == 1
+    run(monkeypatch, tmp_path, {'a.yaml': RENT}, schedule=False)
+    assert len(posts.deletes) == 1
+
+
+def test_an_unreachable_inbox_keeps_what_was_scheduled(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT})
+    monkeypatch.setattr(r.urllib.request, 'urlopen', failing_urlopen(r.urllib.error.URLError('down')))
+    with pytest.raises(SystemExit):
+        run(monkeypatch, tmp_path, {'a.yaml': PLANTS})
+    assert list(r.load_scheduled()) == [r.occurrence_key('pay-rent', datetime.date(2026, 6, 15))]

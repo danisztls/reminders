@@ -70,6 +70,7 @@ inbox:
   channel: reminders # the default
   error_channel: ops # optional: file and config errors go here instead of `channel`
   feedback: true # the default: messages offer a `done` answer (see below)
+  schedule: true # the default: the inbox delivers upcoming notices on time (see below)
   token: inb_... # or set INBOX_TOKEN
   priority: 3 # optional, 1-5
 ```
@@ -79,6 +80,8 @@ inbox:
 Messages carry tags in groups the inbox can filter a channel by: `state` (`early`, `due` or `late`) and `schedule` (`once`, `recurring`, `weekly`, `monthly` or `yearly`), with the reminder's own `tags` in no group.
 
 **Done from the inbox:** each message offers a `done` answer. On every run, `reminders` first reads the answers back (`GET /feedback`) and completes each reminder answered `done`, exactly as `reminders done` would, as of when you answered: a recurring reminder's `last:` is bumped in its file, any other has its occurrence marked done. An answer only counts for the occurrence its message was about, so a stale one never completes a later occurrence; changing or clearing an answer afterwards doesn't undo it. The position read up to is kept in `$XDG_DATA_HOME/reminders/feedback.json`. Set `feedback: false` to send messages without the answer and skip reading them.
+
+**Delivered on time, even when this computer is off:** each run also posts every reminder's next notice ahead of time, for the inbox to deliver when it's due (its `deliver` field), so a reminder arrives on time when the hourly check isn't running. That's the first notice of the next occurrence (the `early` one, if set) up to a year ahead; the later notices, like a late re-notification, still come from the hourly check. A run posts only what's new or changed since the last one, so editing a reminder updates its scheduled notice, moving its date replaces it, and deleting it (or `reminders done`, or removing its file from `paths`) cancels it. A file that doesn't read cleanly (missing, broken YAML, an entry that no longer validates) cancels nothing, so a half-saved edit can't wipe out its reminders. Changes take effect on the next run, so an edit made shortly before a notice is due may arrive too late to change it; see [Syncing on save](#syncing-on-save). What's scheduled is kept in `$XDG_DATA_HOME/reminders/scheduled.json`. Set `schedule: false` to stop, which cancels whatever is still waiting.
 
 A reminder the inbox didn't take isn't recorded as notified, so the next run tries again. A network failure, rate limit or server error just ends the run with a message on stderr; any other refusal (a bad token, an unknown channel) is a critical error, reported to the desktop when the inbox won't take it either.
 
@@ -147,6 +150,28 @@ Check status:
 ```sh
 systemctl --user status reminders.timer
 journalctl --user -u reminders.service
+```
+
+### Syncing on save
+
+With an inbox, an edit reaches its scheduled notices on the next run. To run as soon as a reminder file is saved instead, add a path unit next to the timer, with a `PathChanged=` line for each file in `paths`:
+
+```ini
+# ~/.config/systemd/user/reminders.path
+[Unit]
+Description=Reminders: run when a reminder file changes
+
+[Path]
+PathChanged=%h/.config/reminders/reminders.yaml
+Unit=reminders.service
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now reminders.path
 ```
 
 ## Requirements

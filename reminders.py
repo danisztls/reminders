@@ -12,6 +12,7 @@ import sys
 import json
 import hashlib
 import urllib.error
+import urllib.parse
 import urllib.request
 import shutil
 import argparse
@@ -34,6 +35,7 @@ TODAY = datetime.date.today()
 NOW = datetime.datetime.now()
 DAY_START = 0  # hour 0-23 a bare date counts as the start of its day; 0 = midnight
 INBOX = None  # {url, token, channel, priority} when notifications go to an inbox, else notify-send
+SCHEDULED = {}  # key -> what was scheduled in the inbox (see sync_schedule)
 
 _DAY_NAMES = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
@@ -198,6 +200,7 @@ paths:
 #   priority: 3
 #   error_channel: ops  # file and config errors, instead of `channel`
 #   feedback: true      # offer a `done` answer that completes the reminder
+#   schedule: true      # have the inbox deliver upcoming notices on time
     '''
 
     with open(config_file, 'w') as f:
@@ -361,7 +364,8 @@ def load_inbox(config: dict) -> dict | None:
         return None
     if not isinstance(block, dict):
         raise ValueError("inbox must be a mapping with url, channel and token")
-    unknown = set(block) - {'url', 'token', 'channel', 'error_channel', 'priority', 'feedback'}
+    unknown = set(block) - {'url', 'token', 'channel', 'error_channel', 'priority', 'feedback',
+                            'schedule'}
     if unknown:
         raise ValueError(f"inbox: unknown keys {sorted(unknown)}")
     url = str(block.get('url') or os.getenv('INBOX_URL', '')).rstrip('/')
@@ -379,11 +383,13 @@ def load_inbox(config: dict) -> dict | None:
     if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)
                                  or not 1 <= priority <= 5):
         raise ValueError(f"inbox: priority must be an integer 1-5, got {priority!r}")
-    feedback = block.get('feedback', True)
-    if not isinstance(feedback, bool):
-        raise ValueError(f"inbox: feedback must be true or false, got {feedback!r}")
+    flags = {}
+    for name in ('feedback', 'schedule'):
+        flags[name] = block.get(name, True)
+        if not isinstance(flags[name], bool):
+            raise ValueError(f"inbox: {name} must be true or false, got {flags[name]!r}")
     return {'url': url, 'token': token, 'channel': channel, 'error_channel': error_channel,
-            'priority': priority, 'feedback': feedback}
+            'priority': priority, **flags}
 
 def _cut_bytes(text: str, limit: int) -> str:
     encoded = text.encode()
@@ -413,15 +419,16 @@ def post_to_inbox(inbox: dict, title: str, body: str | None = None, *,
     envelope = inbox_envelope(inbox, title, body, **kwargs)
     inbox_request(inbox, f"/{channel or inbox['channel']}", envelope)
 
-def inbox_request(inbox: dict, path: str, payload: dict | None = None) -> dict:
-    """POST `payload` (or GET, without one) to the inbox; the JSON answer."""
+def inbox_request(inbox: dict, path: str, payload: dict | None = None,
+                  method: str | None = None) -> dict:
+    """POST `payload` (or GET, without one, or `method`) to the inbox; the JSON answer."""
     headers = {'Authorization': f"Bearer {inbox['token']}", 'User-Agent': 'reminders'}
     if payload is not None:
         headers['Content-Type'] = 'application/json'
     request = urllib.request.Request(
         f"{inbox['url']}{path}",
         data=json.dumps(payload).encode() if payload is not None else None,
-        method='POST' if payload is not None else 'GET',
+        method=method or ('POST' if payload is not None else 'GET'),
         headers=headers,
     )
     try:
@@ -531,6 +538,77 @@ def sync_feedback(config: dict, state: dict) -> None:
         save_state(state)
     save_cursor(after)
 
+# --- scheduling: the inbox delivers upcoming notices even when this computer is off ---
+
+SCHEDULE_HORIZON = datetime.timedelta(days=365)  # the inbox takes up to 400 days
+SCHEDULE_PER_RUN = 30  # posts per run; the inbox takes 60 a minute per token
+
+def _scheduled_file() -> Path:
+    return DATA_DIR / 'scheduled.json'
+
+def load_scheduled() -> dict:
+    """What this computer has scheduled in the inbox: key -> {deliver, hash, path, channel}."""
+    try:
+        data = json.loads(_scheduled_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def save_scheduled(scheduled: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _scheduled_file().write_text(json.dumps(scheduled, sort_keys=True))
+
+def plan_notice(reminder: 'Reminder', reminder_id: str, trigger_date, next_date, source: str) -> dict | None:
+    """The first notice of an upcoming occurrence, as the inbox should deliver it
+    at its trigger time: the envelope a run then would post, plus `deliver`.
+    None when it's further ahead than the inbox schedules."""
+    deliver = _as_datetime(trigger_date)
+    if deliver - NOW > SCHEDULE_HORIZON:
+        return None
+    early = deliver < _as_datetime(next_date)
+    envelope = inbox_envelope(INBOX, reminder.name, reminder.desc, due=next_date,
+                              key=occurrence_key(reminder_id, next_date),
+                              priority=notice_priority(reminder, early, False), link=reminder.link,
+                              tags=notice_tags(reminder, early, False), feedback=INBOX['feedback'])
+    envelope['deliver'] = deliver.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    digest = hashlib.sha256(json.dumps([INBOX['channel'], envelope], sort_keys=True).encode())
+    return {'envelope': envelope, 'deliver': deliver.isoformat(), 'hash': digest.hexdigest()[:32],
+            'path': source, 'channel': INBOX['channel']}
+
+def delivered_by_schedule(key: str) -> datetime.datetime | None:
+    """When the inbox delivered (or is delivering) this notice for us, if it did."""
+    entry = SCHEDULED.get(key)
+    if not entry:
+        return None
+    deliver = datetime.datetime.fromisoformat(entry['deliver'])
+    return deliver if deliver <= NOW else None
+
+def sync_schedule(plan: dict, unsure: set) -> None:
+    """Make the inbox's scheduled notices match `plan`: cancel what's no longer
+    planned and post what's new or changed, soonest first. Entries from a file in
+    `unsure` (unreadable, or with an entry skipped) are never cancelled, as their
+    reminders may only look gone. Updates SCHEDULED as it goes."""
+    for key, entry in sorted(SCHEDULED.items()):
+        if key in plan:
+            continue
+        if datetime.datetime.fromisoformat(entry['deliver']) <= NOW:
+            del SCHEDULED[key]  # delivered; nothing left to cancel
+            continue
+        if entry.get('path') in unsure:
+            continue
+        channel = urllib.parse.quote(entry.get('channel') or INBOX['channel'])
+        inbox_request(INBOX, f"/{channel}?key={urllib.parse.quote(key)}", method='DELETE')
+        del SCHEDULED[key]
+    posts = 0
+    for key, entry in sorted(plan.items(), key=lambda item: item[1]['deliver']):
+        if SCHEDULED.get(key, {}).get('hash') == entry['hash']:
+            continue
+        if posts == SCHEDULE_PER_RUN:
+            break  # the rest go on the next run
+        inbox_request(INBOX, f"/{urllib.parse.quote(entry['channel'])}", entry['envelope'])
+        SCHEDULED[key] = {k: entry[k] for k in ('deliver', 'hash', 'path', 'channel')}
+        posts += 1
+
 def _clamp_date(year: int, month: int, day: int) -> datetime.date:
     return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
 
@@ -614,7 +692,10 @@ def notice_tags(reminder: 'Reminder', early: bool, late: bool) -> dict:
         tags[''] = list(reminder.tags)
     return tags
 
-def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
+def check_reminder(reminder: 'Reminder', state: dict, seen: dict,
+                   plan: dict | None = None, source: str = '') -> None:
+    """Notify a reminder that is due. With a `plan`, an upcoming one's first
+    notice goes in it instead, for the inbox to deliver (see sync_schedule)."""
     name = reminder.name
     reminder_id = slugify(name)
     if reminder_id in seen:
@@ -624,12 +705,23 @@ def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     trigger_date, next_date = get_trigger_date(reminder)
     if trigger_date is None:
         return
-    if _as_datetime(trigger_date) > NOW:
-        return
 
     entry = state.get(reminder_id)
     target_date = str(next_date)
     if entry and entry.get('done') and entry['target_date'] == target_date:
+        return
+    key = occurrence_key(reminder_id, next_date)
+    if _as_datetime(trigger_date) > NOW:
+        if plan is not None:
+            notice = plan_notice(reminder, reminder_id, trigger_date, next_date, source)
+            if notice:
+                plan[key] = notice
+        return
+
+    delivered = delivered_by_schedule(key)
+    if delivered and not (entry and entry['target_date'] == target_date):
+        # The inbox sent the first notice on time; carry on from there.
+        state[reminder_id] = {'last_notified': delivered, 'target_date': target_date}
         return
     if is_fixed_schedule(reminder):
         if entry and entry['target_date'] == target_date:
@@ -639,17 +731,17 @@ def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
 
     is_early = NOW < _as_datetime(next_date)
     is_late = bool(entry and entry['target_date'] == target_date) and not is_early
-    send_notification(name, reminder.desc, due=next_date, late=is_late,
-                      key=occurrence_key(reminder_id, next_date),
+    send_notification(name, reminder.desc, due=next_date, late=is_late, key=key,
                       priority=notice_priority(reminder, is_early, is_late),
                       link=reminder.link, tags=notice_tags(reminder, is_early, is_late),
                       ask_done=True)
     state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
 
-def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> None:
+def check_reminders(reminders: list, state: dict, seen: dict, source: str,
+                    plan: dict | None = None) -> None:
     for reminder in reminders:
         try:
-            check_reminder(reminder, state, seen)
+            check_reminder(reminder, state, seen, plan, source)
         except InboxError:
             raise  # a delivery failure ends the run; main() saves what was sent
         except Exception as e:
@@ -889,7 +981,7 @@ def select_reminder(config: dict) -> tuple:
     return reminder, path
 
 def main():
-    global DAY_START, INBOX
+    global DAY_START, INBOX, SCHEDULED
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
     parser.add_argument('--summary', action='store_true', help="Pretty-print a summary of all reminders.")
     parser.add_argument('--config', metavar='PATH', help="Use an alternate config file.")
@@ -937,6 +1029,10 @@ def main():
 
     state = load_state()
     seen = {}
+    SCHEDULED = load_scheduled() if INBOX else {}
+    # With scheduling off, an empty plan cancels whatever is still waiting.
+    plan = {} if INBOX and (INBOX['schedule'] or SCHEDULED) else None
+    unsure = set()
 
     try:
         if INBOX and INBOX['feedback']:
@@ -944,20 +1040,31 @@ def main():
         for path in config['paths']:
             full_path = os.path.expanduser(path)
             try:
+                warned = len(WARNINGS)
                 reminders = read_reminders(full_path)
             except (OSError, yaml.YAMLError) as e:
+                unsure.add(full_path)
                 report_file_error(full_path, e, state)
                 continue
-            check_reminders(reminders, state, seen, full_path)
+            if len(WARNINGS) > warned:
+                unsure.add(full_path)  # an entry was skipped
+            check_reminders(reminders, state, seen, full_path,
+                            plan if INBOX and INBOX['schedule'] else None)
+        if plan is not None:
+            sync_schedule(plan, unsure)
     except InboxError as e:
         # Keep what was delivered; the rest is retried on the next run.
         save_state(state)
+        if INBOX:
+            save_scheduled(SCHEDULED)
         if e.transient:
             sys.exit(f"reminders: {e}")
         fatal(str(e))
 
     prune_state(state, seen)
     save_state(state)
+    if INBOX:
+        save_scheduled(SCHEDULED)
 
 if __name__ == "__main__":
     main()
