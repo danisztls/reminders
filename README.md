@@ -13,19 +13,13 @@ Your reminders are plain YAML files you own: keep them in a dotfiles repo, edit 
 
 ## Installation
 
-**pipx / pip** (from source):
-
 ```sh
-pipx install git+https://github.com/danisztls/reminders
+uv tool install git+https://github.com/danisztls/reminders
 # or
-pip install git+https://github.com/danisztls/reminders
+pipx install git+https://github.com/danisztls/reminders
 ```
 
-**Arch Linux (AUR):**
-
-```sh
-yay -S reminders-git
-```
+Both put the `reminders` command in `~/.local/bin`, where the systemd service below expects it.
 
 ## Setup
 

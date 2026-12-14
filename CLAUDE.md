@@ -11,8 +11,8 @@ uv sync
 # Run directly
 uv run reminders
 
-# Build and install (for local testing)
-uv pip install -e .
+# Install the command from this checkout (edits take effect without reinstalling)
+uv tool install --editable .
 
 # Run tests
 uv run pytest
@@ -30,4 +30,4 @@ Single-file Python CLI (`reminders.py`) that reads YAML reminder files and fires
 
 **Frequency format:** string like `1d`, `2w`, `3m`, `1y` — parsed in `parse_freq` using `dateutil.relativedelta`. `reminders.template.yaml` is the source of truth for the reminder file format docs.
 
-**Packaging:** `pyproject.toml` with UV/hatchling; the `dist/arch/` submodule is the AUR package (`reminders-git`). The `reminders.service` and `reminders.timer` are systemd user units for running the tool hourly.
+**Packaging:** `pyproject.toml` with UV/hatchling, installed with `uv tool install` (no distro package). The `reminders.service` and `reminders.timer` are systemd user units for running the tool hourly; the service runs `%h/.local/bin/reminders`, where uv and pipx put the command.

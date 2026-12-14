@@ -4,4 +4,4 @@ Wants=default.target
 
 [Service]
 Type=simple
-ExecStart=reminders
+ExecStart=%h/.local/bin/reminders
