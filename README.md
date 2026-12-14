@@ -1,6 +1,6 @@
 # Reminders
 
-A minimal CLI that fires desktop notifications for YAML-defined reminders. No app, no UI — just files and `notify-send`.
+A minimal CLI that fires desktop notifications for YAML-defined reminders. No app, no UI — just files and `notify-send` (or, optionally, a notification inbox).
 
 Your reminders are plain YAML files you own: keep them in a dotfiles repo, edit them in your editor, diff them in git. A systemd timer runs the check hourly and `notify-send` does the rest.
 
@@ -8,6 +8,7 @@ Your reminders are plain YAML files you own: keep them in a dotfiles repo, edit 
 - **Early notifications** — get pinged a configurable while before the due date.
 - **No nagging** — an overdue reminder re-fires at most once per its own precision, and `reminders done` bumps or silences it.
 - **`--summary`** — a colored overview of everything late, soon and upcoming.
+- **Desktop or inbox** — `notify-send` by default, or post to a notification inbox's publish API to get reminders on every device.
 - **Fails soft** — a bad entry is skipped with a warning, never taking the run down with it.
 
 ## Installation
@@ -56,6 +57,24 @@ day_start: 6 # whole-day reminders hold until 06:00
 ```
 
 This only affects bare dates. A reminder with an explicit time (`next: 2026-07-01T01:30`) or an hourly `freq` still fires exactly when scheduled, so add a time to `next` if you want a specific whole-day item to ignore `day_start`. The default is `0` (midnight), which preserves the old behavior.
+
+### `inbox`
+
+To send notifications to an inbox (a publish API taking `POST <url>/<channel>` with a bearer token and a JSON envelope) instead of `notify-send`, add an `inbox` block:
+
+```yaml
+paths:
+  - "~/.config/reminders/reminders.yaml"
+inbox:
+  url: https://inbox.example.org
+  channel: reminders # the default
+  token: inb_... # or set INBOX_TOKEN
+  priority: 3 # optional, 1-5
+```
+
+`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a stable `key`, so a late re-notification replaces the earlier message and comes in as a warning. File and config errors are posted as errors.
+
+A reminder the inbox didn't take isn't recorded as notified, so the next run tries again. A network failure, rate limit or server error just ends the run with a message on stderr; any other refusal (a bad token, an unknown channel) is a critical error, reported to the desktop when the inbox won't take it either.
 
 ## Reminder format
 
@@ -126,8 +145,7 @@ journalctl --user -u reminders.service
 
 ## Requirements
 
-- Linux or BSD with a running notification daemon (Dunst, Mako, GNOME/KDE's built-in, …)
-- `notify-send` (provided by `libnotify` on most distros)
+- Linux or BSD with a running notification daemon (Dunst, Mako, GNOME/KDE's built-in, …) and `notify-send` (provided by `libnotify` on most distros), unless you use an inbox
 - Python 3.11+
 
 ## Development

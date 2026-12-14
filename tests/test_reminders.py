@@ -1,4 +1,6 @@
 import datetime
+import io
+import json
 
 import pytest
 import yaml
@@ -12,6 +14,7 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(r, 'WARNINGS', [])
     monkeypatch.setattr(r, 'DATA_DIR', tmp_path / 'data')
     monkeypatch.setattr(r, 'STATE_FILE', tmp_path / 'data' / 'state.json')
+    monkeypatch.setattr(r, 'INBOX', None)
 
 
 def freeze(monkeypatch, today: datetime.date, hour: int = 12):
@@ -22,7 +25,7 @@ def freeze(monkeypatch, today: datetime.date, hour: int = 12):
 @pytest.fixture
 def notifications(monkeypatch):
     sent = []
-    monkeypatch.setattr(r, 'send_notification', lambda summary, body: sent.append((summary, body)))
+    monkeypatch.setattr(r, 'notify_desktop', lambda summary, body: sent.append((summary, body)))
     return sent
 
 
@@ -505,3 +508,151 @@ def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
     path.write_text('')
     with pytest.raises(SystemExit):
         r.select_reminder({'paths': [str(path)]})
+
+
+# --- inbox ---
+
+INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders', 'priority': None}
+
+
+class FakeResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def posts(monkeypatch):
+    """Route notifications to a fake inbox and capture each request."""
+    sent = []
+
+    def urlopen(request, timeout):
+        sent.append({'url': request.full_url, 'auth': request.get_header('Authorization'),
+                     'envelope': json.loads(request.data)})
+        return FakeResponse()
+
+    monkeypatch.setattr(r, 'INBOX', dict(INBOX))
+    monkeypatch.setattr(r.urllib.request, 'urlopen', urlopen)
+    return sent
+
+
+def failing_urlopen(error):
+    def urlopen(request, timeout):
+        raise error
+    return urlopen
+
+
+def http_error(code, body=b''):
+    return r.urllib.error.HTTPError('https://inbox.example/reminders', code, 'x', {}, io.BytesIO(body))
+
+
+def test_load_inbox_absent_means_desktop():
+    assert r.load_inbox({'paths': []}) is None
+
+
+def test_load_inbox_defaults_and_env(monkeypatch):
+    monkeypatch.setenv('INBOX_URL', 'https://inbox.example/')
+    monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
+    assert r.load_inbox({'inbox': {}}) == {
+        'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders', 'priority': None}
+
+
+def test_load_inbox_config_beats_env(monkeypatch):
+    monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
+    inbox = r.load_inbox({'inbox': {'url': 'https://a.example', 'token': 'inb_cfg', 'channel': 'todo'}})
+    assert inbox['token'] == 'inb_cfg' and inbox['channel'] == 'todo'
+
+
+@pytest.mark.parametrize('block', [
+    {'token': 'inb_x'},  # no url
+    {'url': 'https://a.example'},  # no token
+    {'url': 'https://a.example', 'token': 'inb_x', 'channel': 'Bad Name'},
+    {'url': 'https://a.example', 'token': 'inb_x', 'priority': 9},
+    {'url': 'https://a.example', 'token': 'inb_x', 'chanel': 'typo'},
+    'https://a.example',
+])
+def test_load_inbox_rejects_bad_blocks(monkeypatch, block):
+    monkeypatch.delenv('INBOX_URL', raising=False)
+    monkeypatch.delenv('INBOX_TOKEN', raising=False)
+    with pytest.raises(ValueError):
+        r.load_inbox({'inbox': block})
+
+
+def test_reminder_posts_to_inbox(monkeypatch, posts, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    r.check_reminders([r.Reminder(name='Dentist', desc='Call first', next=datetime.date(2026, 6, 10))],
+                      {}, {}, 'test')
+    assert notifications == []  # no desktop notification
+    [post] = posts
+    assert post['url'] == 'https://inbox.example/reminders'
+    assert post['auth'] == 'Bearer inb_test'
+    assert post['envelope'] == {
+        'title': 'Dentist', 'body': 'Call first', 'level': 'info',
+        'key': r.message_key('reminder', 'dentist'), 'meta': {'due': '2026-06-10'},
+    }
+
+
+def test_late_refire_is_a_warning_with_the_same_key(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(days=2),
+                         'target_date': '2026-06-10', 'done': False}}
+    r.check_reminders([r.Reminder(name='Dentist', next=datetime.date(2026, 6, 10))], state, {}, 'test')
+    envelope = posts[0]['envelope']
+    assert envelope['level'] == 'warning'
+    assert envelope['meta'] == {'due': '2026-06-10', 'late': True}
+    assert envelope['key'] == r.message_key('reminder', 'dentist')
+    assert 'body' not in envelope
+
+
+def test_inbox_priority_is_sent(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    r.INBOX['priority'] = 4
+    r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 6, 10))], {}, {}, 'test')
+    assert posts[0]['envelope']['priority'] == 4
+
+
+def test_failed_post_is_not_recorded_and_stops_the_run(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    monkeypatch.setattr(r.urllib.request, 'urlopen', failing_urlopen(r.urllib.error.URLError('down')))
+    state = {}
+    with pytest.raises(r.InboxError) as e:
+        r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 6, 10))], state, {}, 'test')
+    assert e.value.transient
+    assert state == {}  # retried next run
+
+
+@pytest.mark.parametrize('code,transient', [(401, False), (404, False), (429, True), (503, True)])
+def test_http_errors_are_classified(monkeypatch, posts, code, transient):
+    monkeypatch.setattr(r.urllib.request, 'urlopen',
+                        failing_urlopen(http_error(code, b'{"error": "nope", "problems": ["bad"]}')))
+    with pytest.raises(r.InboxError) as e:
+        r.post_to_inbox(r.INBOX, 'X')
+    assert e.value.transient is transient
+    assert f'{code}: nope; bad' in str(e.value)
+
+
+def test_fatal_posts_to_inbox_when_automated(monkeypatch, posts, notifications):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')
+    with pytest.raises(SystemExit):
+        r.fatal('invalid config')
+    assert notifications == []
+    assert posts[0]['envelope']['level'] == 'error'
+    assert posts[0]['envelope']['body'] == 'invalid config'
+
+
+def test_fatal_falls_back_to_desktop_when_inbox_refuses(monkeypatch, posts, notifications):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')
+    monkeypatch.setattr(r.shutil, 'which', lambda _: '/usr/bin/notify-send')
+    monkeypatch.setattr(r.urllib.request, 'urlopen', failing_urlopen(http_error(401)))
+    with pytest.raises(SystemExit):
+        r.fatal('inbox answered 401')
+    assert notifications == [('Reminders: error', 'inbox answered 401')]
+
+
+def test_long_title_and_body_are_cut(posts):
+    r.post_to_inbox(r.INBOX, 'x' * 300, 'é' * 20000)
+    envelope = posts[0]['envelope']
+    assert len(envelope['title']) == 250
+    assert len(envelope['body'].encode()) <= 32 * 1024

@@ -10,6 +10,9 @@ import os
 import re
 import sys
 import json
+import hashlib
+import urllib.error
+import urllib.request
 import shutil
 import argparse
 import calendar
@@ -30,6 +33,7 @@ STATE_FILE = DATA_DIR / "state.json"
 TODAY = datetime.date.today()
 NOW = datetime.datetime.now()
 DAY_START = 0  # hour 0-23 a bare date counts as the start of its day; 0 = midnight
+INBOX = None  # {url, token, channel, priority} when notifications go to an inbox, else notify-send
 
 _DAY_NAMES = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
@@ -50,13 +54,22 @@ def is_automated() -> bool:
     return not sys.stderr.isatty()
 
 def fatal(msg: str) -> None:
-    """Print a critical error and exit. On an unattended run also raise a desktop
-    notification, since stderr just disappears into the journal there."""
-    if is_automated() and shutil.which('notify-send'):
-        try:
-            send_notification("Reminders: error", msg)
-        except Exception:
-            pass  # never let a broken notifier mask the original error
+    """Print a critical error and exit. On an unattended run also send a
+    notification, since stderr just disappears into the journal there: to the
+    inbox when one is configured, else (or when it refuses) to the desktop."""
+    if is_automated():
+        delivered = False
+        if INBOX:
+            try:
+                post_to_inbox(INBOX, "Reminders: error", msg, level='error', key='reminders-error')
+                delivered = True
+            except Exception:
+                pass  # never let a broken notifier mask the original error
+        if not delivered and shutil.which('notify-send'):
+            try:
+                notify_desktop("Reminders: error", msg)
+            except Exception:
+                pass
     sys.exit(f"reminders: {msg}")
 
 class Reminder(BaseModel):
@@ -146,6 +159,14 @@ paths:
 # Hour (0-23) a bare date counts as the start of its day; whole-day reminders
 # wait until then instead of firing at midnight. Add a time to `next` to bypass.
 # day_start: 6
+
+# Send notifications to an inbox instead of notify-send. `url` and `token` may
+# come from INBOX_URL and INBOX_TOKEN instead.
+# inbox:
+#   url: https://inbox.example.org
+#   channel: reminders
+#   token: inb_...
+#   priority: 3
     '''
 
     with open(config_file, 'w') as f:
@@ -252,8 +273,111 @@ def read_reminders(file_path: str) -> list:
             warn(f"skipping {label!r} in {file_path}: {_fmt_validation_error(e)}")
     return reminders
 
-def send_notification(summary: str, body: str) -> None:
+def send_notification(title: str, body: str | None = None, *, due=None, late: bool = False,
+                      key: str | None = None, level: str = 'info') -> None:
+    """Deliver one notification: to the inbox when configured, else notify-send."""
+    if INBOX:
+        post_to_inbox(INBOX, title, body, due=due, late=late, key=key, level=level)
+    else:
+        notify_desktop(title, _desktop_text(body, due, late))
+
+def _desktop_text(body: str | None, due, late: bool) -> str:
+    if due is None:
+        text = body or ''
+    elif body:
+        text = f"{body} [{due}]"
+    else:
+        text = str(due)
+    return f"{text} [LATE]" if late else text
+
+def notify_desktop(summary: str, body: str) -> None:
     subprocess.run(['notify-send', summary, body])
+
+# --- inbox (see docs/publishing.md in the inbox repo) ---
+
+INBOX_TIMEOUT = 10  # seconds
+_CHANNEL_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
+
+class InboxError(Exception):
+    """A post the inbox didn't take. `transient` failures (network, rate limit,
+    server error) are expected to clear on their own by the next run."""
+    def __init__(self, msg: str, transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient
+
+def load_inbox(config: dict) -> dict | None:
+    """The validated `inbox:` config block, or None when there isn't one.
+    `url` and `token` fall back to INBOX_URL and INBOX_TOKEN."""
+    block = config.get('inbox')
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        raise ValueError("inbox must be a mapping with url, channel and token")
+    unknown = set(block) - {'url', 'token', 'channel', 'priority'}
+    if unknown:
+        raise ValueError(f"inbox: unknown keys {sorted(unknown)}")
+    url = str(block.get('url') or os.getenv('INBOX_URL', '')).rstrip('/')
+    token = str(block.get('token') or os.getenv('INBOX_TOKEN', ''))
+    channel = str(block.get('channel') or 'reminders')
+    priority = block.get('priority')
+    if not url.startswith(('https://', 'http://')):
+        raise ValueError("inbox needs a url (or INBOX_URL)")
+    if not token:
+        raise ValueError("inbox needs a token (or INBOX_TOKEN)")
+    if not _CHANNEL_RE.match(channel):
+        raise ValueError(f"inbox: invalid channel name {channel!r}")
+    if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)
+                                 or not 1 <= priority <= 5):
+        raise ValueError(f"inbox: priority must be an integer 1-5, got {priority!r}")
+    return {'url': url, 'token': token, 'channel': channel, 'priority': priority}
+
+def _cut_bytes(text: str, limit: int) -> str:
+    encoded = text.encode()
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit - 3].decode(errors='ignore') + '…'
+
+def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None,
+                   late: bool = False, key: str | None = None, level: str = 'info') -> dict:
+    envelope = {
+        'title': title if len(title) <= 250 else title[:249] + '…',
+        'body': _cut_bytes(body, 32 * 1024) if body else None,
+        'level': 'warning' if late and level == 'info' else level,
+        'priority': inbox.get('priority'),
+        'key': key,
+        'meta': {'due': str(due), **({'late': True} if late else {})} if due is not None else None,
+    }
+    return {k: v for k, v in envelope.items() if v is not None}
+
+def post_to_inbox(inbox: dict, title: str, body: str | None = None, **kwargs) -> None:
+    envelope = inbox_envelope(inbox, title, body, **kwargs)
+    request = urllib.request.Request(
+        f"{inbox['url']}/{inbox['channel']}",
+        data=json.dumps(envelope).encode(),
+        method='POST',
+        headers={
+            'Authorization': f"Bearer {inbox['token']}",
+            'Content-Type': 'application/json',
+            'User-Agent': 'reminders',
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=INBOX_TIMEOUT):
+            return
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read() or b'{}')
+            reason = '; '.join([data.get('error', ''), *data.get('problems', [])]).strip('; ')
+        except (ValueError, AttributeError):
+            reason = ''
+        transient = e.code == 429 or e.code >= 500
+        raise InboxError(f"inbox answered {e.code}" + (f": {reason}" if reason else ''), transient)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise InboxError(f"inbox unreachable: {getattr(e, 'reason', e)}", transient=True)
+
+def message_key(prefix: str, ident: str) -> str:
+    """A stable inbox key (at most 64 chars): a re-post replaces the earlier message."""
+    return f"{prefix}-{hashlib.sha256(ident.encode()).hexdigest()[:32]}"
 
 def _clamp_date(year: int, month: int, day: int) -> datetime.date:
     return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
@@ -330,21 +454,17 @@ def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     elif entry and entry['last_notified'] + calc_cooldown(reminder) > NOW:
         return
 
-    is_late = entry and entry['target_date'] == target_date
-    late_tag = ' [LATE]' if is_late else ''
-
-    summary = name
-    if reminder.desc:
-        body = f"{reminder.desc} [{next_date}]{late_tag}"
-    else:
-        body = f"{next_date}{late_tag}"
-    send_notification(summary, body)
+    is_late = bool(entry and entry['target_date'] == target_date)
+    send_notification(name, reminder.desc, due=next_date, late=is_late,
+                      key=message_key('reminder', reminder_id))
     state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
 
 def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> None:
     for reminder in reminders:
         try:
             check_reminder(reminder, state, seen)
+        except InboxError:
+            raise  # a delivery failure ends the run; main() saves what was sent
         except Exception as e:
             warn(f"skipping {reminder.name!r} in {source}: {e}")
 
@@ -354,7 +474,8 @@ def report_file_error(path: str, error: Exception, state: dict) -> None:
     entry = state.get(key)
     if entry and entry['last_notified'] + relativedelta(days=1) > NOW:
         return
-    send_notification("Reminders: file error", f"{path}: {error}")
+    send_notification("Reminders: file error", f"{path}: {error}", level='error',
+                      key=message_key('reminders-file', path))
     state[key] = {'last_notified': NOW, 'target_date': ''}
 
 def parse_freq(freq: str) -> relativedelta:
@@ -573,7 +694,7 @@ def select_reminder(config: dict) -> tuple:
     return reminder, path
 
 def main():
-    global DAY_START
+    global DAY_START, INBOX
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
     parser.add_argument('--summary', action='store_true', help="Pretty-print a summary of all reminders.")
     parser.add_argument('--config', metavar='PATH', help="Use an alternate config file.")
@@ -612,20 +733,31 @@ def main():
         print_summary(config)
         return
 
-    if shutil.which('notify-send') is None:
-        fatal("notify-send not found (install libnotify)")
+    try:
+        INBOX = load_inbox(config)
+    except ValueError as e:
+        fatal(str(e))
+    if INBOX is None and shutil.which('notify-send') is None:
+        fatal("notify-send not found (install libnotify, or configure an inbox)")
 
     state = load_state()
     seen = {}
 
-    for path in config['paths']:
-        full_path = os.path.expanduser(path)
-        try:
-            reminders = read_reminders(full_path)
-        except (OSError, yaml.YAMLError) as e:
-            report_file_error(full_path, e, state)
-            continue
-        check_reminders(reminders, state, seen, full_path)
+    try:
+        for path in config['paths']:
+            full_path = os.path.expanduser(path)
+            try:
+                reminders = read_reminders(full_path)
+            except (OSError, yaml.YAMLError) as e:
+                report_file_error(full_path, e, state)
+                continue
+            check_reminders(reminders, state, seen, full_path)
+    except InboxError as e:
+        # Keep what was delivered; the rest is retried on the next run.
+        save_state(state)
+        if e.transient:
+            sys.exit(f"reminders: {e}")
+        fatal(str(e))
 
     prune_state(state, seen)
     save_state(state)
