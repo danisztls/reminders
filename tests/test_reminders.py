@@ -2,6 +2,7 @@ import datetime
 import io
 import json
 import time
+import types
 
 import pytest
 import yaml
@@ -1110,3 +1111,74 @@ def test_an_unreachable_inbox_keeps_what_was_scheduled(monkeypatch, tmp_path, po
     with pytest.raises(SystemExit):
         run(monkeypatch, tmp_path, {'a.yaml': PLANTS})
     assert list(r.load_scheduled()) == [r.occurrence_key('pay-rent', datetime.date(2026, 6, 15))]
+
+
+# --- install-units ---
+
+@pytest.fixture
+def units(monkeypatch, tmp_path):
+    """The units dir, with systemctl calls recorded instead of run."""
+    calls = []
+    monkeypatch.setattr(r, 'UNITS_DIR', tmp_path / 'systemd')
+    monkeypatch.setattr(r, 'systemctl', lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(r, 'own_command', lambda: ['/opt/my tools/reminders'])
+    return types.SimpleNamespace(dir=r.UNITS_DIR, calls=calls)
+
+
+def install(monkeypatch, tmp_path, *extra):
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump({'paths': [str(tmp_path / 'a.yaml'), str(tmp_path / 'a.yaml'),
+                                                str(tmp_path / '100%.yaml')]}))
+    monkeypatch.setattr(r.sys, 'argv', ['reminders', '--config', str(config), 'install-units', *extra])
+    r.main()
+    return config
+
+
+def test_install_units_writes_and_enables(monkeypatch, tmp_path, units):
+    config = install(monkeypatch, tmp_path)
+    service = (units.dir / 'reminders.service').read_text()
+    assert f'ExecStart="/opt/my tools/reminders" --config {config}\n' in service
+    assert 'Type=oneshot' in service
+    path = (units.dir / 'reminders.path').read_text()
+    assert [l for l in path.splitlines() if l.startswith('PathChanged=')] == [
+        f'PathChanged={tmp_path}/a.yaml', f'PathChanged={tmp_path}/100%%.yaml', f'PathChanged={config}']
+    assert 'OnCalendar=hourly' in (units.dir / 'reminders.timer').read_text()
+    assert units.calls == [('daemon-reload',), ('enable', '--now', 'reminders.timer', 'reminders.path')]
+
+
+def test_install_units_rewrites_its_own_but_not_others(monkeypatch, tmp_path, units):
+    install(monkeypatch, tmp_path)
+    install(monkeypatch, tmp_path)  # rerun after a config change: fine
+    (units.dir / 'reminders.timer').write_text('[Timer]\nOnCalendar=daily\n')
+    with pytest.raises(SystemExit, match='not written by install-units'):
+        install(monkeypatch, tmp_path)
+    assert (units.dir / 'reminders.timer').read_text() == '[Timer]\nOnCalendar=daily\n'
+
+
+def test_install_units_remove(monkeypatch, tmp_path, units):
+    install(monkeypatch, tmp_path)
+    (units.dir / 'reminders.path').write_text('[Path]\n')  # hand-made: kept
+    units.calls.clear()
+    monkeypatch.setattr(r.sys, 'argv', ['reminders', 'install-units', '--remove'])
+    r.main()
+    assert sorted(p.name for p in units.dir.iterdir()) == ['reminders.path']
+    assert units.calls == [('disable', '--now', 'reminders.timer'), ('daemon-reload',)]
+    assert r.WARNINGS
+
+
+@pytest.mark.parametrize('arg,expected', [
+    ('/usr/bin/reminders', '/usr/bin/reminders'),
+    ('/home/me/my bin/reminders', '"/home/me/my bin/reminders"'),
+    ('/a/50%$x', '/a/50%%$$x'),
+    ('/a/"q"', '"/a/\\"q\\""'),
+])
+def test_exec_arg(arg, expected):
+    assert r._exec_arg(arg) == expected
+
+
+def test_own_command(monkeypatch, tmp_path):
+    monkeypatch.setattr(r.sys, 'argv', [str(tmp_path / 'bin' / 'reminders')])
+    assert r.own_command() == [str(tmp_path / 'bin' / 'reminders')]
+    monkeypatch.setattr(r.sys, 'argv', ['reminders.py'])
+    monkeypatch.chdir(tmp_path)
+    assert r.own_command() == [r.sys.executable, str(tmp_path / 'reminders.py')]

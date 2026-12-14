@@ -980,6 +980,106 @@ def select_reminder(config: dict) -> tuple:
     reminder, path, _, _ = candidates[int(choice) - 1]
     return reminder, path
 
+UNITS_DIR = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"), "systemd/user")
+UNIT_MARK = '# Written by `reminders install-units`, which rewrites or removes it.'
+UNIT_NAMES = ('reminders.service', 'reminders.timer', 'reminders.path')
+
+def own_command() -> list[str]:
+    """How systemd should start this reminders: the script it was run as."""
+    script = sys.argv[0]
+    if os.sep not in script:
+        script = shutil.which(script) or script
+    script = Path(script).absolute()
+    if script.suffix == '.py':
+        return [sys.executable, str(script)]
+    return [str(script)]
+
+def _exec_arg(arg: str) -> str:
+    arg = arg.replace('%', '%%').replace('$', '$$')
+    if re.search(r'[\s"\'\\;]', arg):
+        arg = '"' + arg.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return arg
+
+def unit_files(command: list[str], watched: list[Path]) -> dict:
+    exec_start = ' '.join(_exec_arg(a) for a in command)
+    path_lines = ''.join(f"PathChanged={str(p).replace('%', '%%')}\n" for p in watched)
+    return {
+        'reminders.service': f'''{UNIT_MARK}
+[Unit]
+Description=Reminders: send the reminders that are due
+
+[Service]
+Type=oneshot
+ExecStart={exec_start}
+''',
+        'reminders.timer': f'''{UNIT_MARK}
+[Unit]
+Description=Reminders: check hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=reminders.service
+
+[Install]
+WantedBy=timers.target
+''',
+        'reminders.path': f'''{UNIT_MARK}
+[Unit]
+Description=Reminders: run when a reminder file or the config changes
+
+[Path]
+{path_lines}Unit=reminders.service
+
+[Install]
+WantedBy=paths.target
+''',
+    }
+
+def systemctl(*args: str) -> bool:
+    if shutil.which('systemctl') is None:
+        return False
+    return subprocess.run(['systemctl', '--user', *args]).returncode == 0
+
+def _ours(path: Path) -> bool:
+    return UNIT_MARK in path.read_text()
+
+def install_units(command: list[str], watched: list[Path]) -> None:
+    files = unit_files(command, watched)
+    for name in files:
+        path = UNITS_DIR / name
+        if path.exists() and not _ours(path):
+            sys.exit(f"reminders: {path} was not written by install-units; move it away first")
+    UNITS_DIR.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (UNITS_DIR / name).write_text(text)
+        print(f"wrote {UNITS_DIR / name}")
+    if not (systemctl('daemon-reload') and systemctl('enable', '--now', 'reminders.timer', 'reminders.path')):
+        sys.exit("reminders: could not enable the units; run "
+                 "`systemctl --user enable --now reminders.timer reminders.path`")
+    print("enabled reminders.timer and reminders.path")
+
+def remove_units() -> None:
+    ours = []
+    for name in UNIT_NAMES:
+        path = UNITS_DIR / name
+        if not path.exists():
+            continue
+        if _ours(path):
+            ours.append(path)
+        else:
+            warn(f"leaving {path}: not written by install-units")
+    if not ours:
+        print("no units to remove")
+        return
+    enabled = [p.name for p in ours if p.suffix != '.service']
+    if enabled:
+        systemctl('disable', '--now', *enabled)
+    for path in ours:
+        path.unlink()
+        print(f"removed {path}")
+    systemctl('daemon-reload')
+
 def main():
     global DAY_START, INBOX, SCHEDULED
     parser = argparse.ArgumentParser(description="Trigger notifications for reminders.")
@@ -988,7 +1088,13 @@ def main():
     subparsers = parser.add_subparsers(dest='command')
     done_parser = subparsers.add_parser('done', help="Mark a reminder as completed (bumps its `last` to today).")
     done_parser.add_argument('name', nargs='?', help="Reminder name (or its slug); omit to pick from a menu.")
+    units_parser = subparsers.add_parser('install-units', help="Install and enable systemd user units: hourly runs, and a run whenever a reminder file changes.")
+    units_parser.add_argument('--remove', action='store_true', help="Disable and remove the units instead.")
     args = parser.parse_args()
+
+    if args.command == 'install-units' and args.remove:
+        remove_units()
+        return
 
     config_file = Path(args.config).expanduser() if args.config else CONFIG_FILE
     if not config_file.is_file():
@@ -1007,6 +1113,14 @@ def main():
     if isinstance(day_start, bool) or not isinstance(day_start, int) or not 0 <= day_start <= 23:
         fatal(f"day_start must be an integer hour 0-23, got {day_start!r}")
     DAY_START = day_start
+
+    if args.command == 'install-units':
+        command = own_command()
+        if args.config:
+            command += ['--config', str(config_file.absolute())]
+        watched = [Path(os.path.expanduser(p)).absolute() for p in config['paths']]
+        install_units(command, list(dict.fromkeys(watched + [config_file.absolute()])))
+        return
 
     if args.command == 'done':
         if args.name:

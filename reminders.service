@@ -1,7 +1,0 @@
-[Unit]
-Description=Reminders Notifier
-Wants=default.target
-
-[Service]
-Type=simple
-ExecStart=%h/.local/bin/reminders

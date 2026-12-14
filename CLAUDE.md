@@ -30,4 +30,4 @@ Single-file Python CLI (`reminders.py`) that reads YAML reminder files and fires
 
 **Frequency format:** string like `1d`, `2w`, `3m`, `1y` — parsed in `parse_freq` using `dateutil.relativedelta`. `reminders.template.yaml` is the source of truth for the reminder file format docs.
 
-**Packaging:** `pyproject.toml` with UV/hatchling, installed with `uv tool install` (no distro package). The `reminders.service` and `reminders.timer` are systemd user units for running the tool hourly; the service runs `%h/.local/bin/reminders`, where uv and pipx put the command.
+**Packaging:** `pyproject.toml` with UV/hatchling, installed with `uv tool install` (no distro package). `reminders install-units` writes and enables the systemd user units (`unit_files`: an hourly timer, a path unit watching each file in `paths` plus the config, and the oneshot service both start) in `UNITS_DIR`, with `ExecStart` from `own_command` (the script it was run as); each file carries `UNIT_MARK`, and units without it are never overwritten or removed. Tests patch `UNITS_DIR`, `systemctl` and `own_command`.

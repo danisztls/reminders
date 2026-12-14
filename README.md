@@ -19,8 +19,6 @@ uv tool install git+https://github.com/danisztls/reminders
 pipx install git+https://github.com/danisztls/reminders
 ```
 
-Both put the `reminders` command in `~/.local/bin`, where the systemd service below expects it.
-
 ## Setup
 
 On first run, `reminders` auto-creates `$XDG_CONFIG_HOME/reminders/config.yaml` with a default reminders file:
@@ -131,41 +129,25 @@ Malformed files or entries don't abort the run: they are skipped with a warning 
 
 ## Automation
 
-Install the included systemd user units to run reminders hourly in the background:
+Install and enable the systemd user units that run reminders in the background:
 
 ```sh
-cp reminders.service reminders.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now reminders.timer
+reminders install-units
 ```
+
+This writes three units to `~/.config/systemd/user/`, all pointing at the `reminders` you ran it with (and at `--config`, if you pass one):
+
+- `reminders.timer` runs the check hourly, catching up on a missed hour after boot.
+- `reminders.path` runs it as soon as a file in `paths`, or the config itself, is saved, so an edit reaches the inbox's scheduled notices right away.
+- `reminders.service` is the run both of them start.
+
+Run `reminders install-units` again after changing `paths`, so the path unit watches the new files. It refuses to overwrite a unit it didn't write. `reminders install-units --remove` disables and deletes them.
 
 Check status:
 
 ```sh
-systemctl --user status reminders.timer
+systemctl --user status reminders.timer reminders.path
 journalctl --user -u reminders.service
-```
-
-### Syncing on save
-
-With an inbox, an edit reaches its scheduled notices on the next run. To run as soon as a reminder file is saved instead, add a path unit next to the timer, with a `PathChanged=` line for each file in `paths`:
-
-```ini
-# ~/.config/systemd/user/reminders.path
-[Unit]
-Description=Reminders: run when a reminder file changes
-
-[Path]
-PathChanged=%h/.config/reminders/reminders.yaml
-Unit=reminders.service
-
-[Install]
-WantedBy=default.target
-```
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now reminders.path
 ```
 
 ## Requirements
