@@ -1,6 +1,7 @@
 import datetime
 import io
 import json
+import time
 
 import pytest
 import yaml
@@ -525,26 +526,44 @@ def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
 # --- inbox ---
 
 INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders',
-         'error_channel': 'reminders', 'priority': None}
+         'error_channel': 'reminders', 'priority': None, 'feedback': True}
 
 
 class FakeResponse:
+    def __init__(self, body: dict):
+        self.body = json.dumps(body).encode()
+
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         return False
 
+    def read(self):
+        return self.body
+
+
+class Posts(list):
+    """POSTs to the fake inbox; `pages` are its answers to GET /feedback, in turn,
+    and `reads` the URLs those GETs asked for."""
+    def __init__(self):
+        super().__init__()
+        self.pages = []
+        self.reads = []
+
 
 @pytest.fixture
 def posts(monkeypatch):
     """Route notifications to a fake inbox and capture each request."""
-    sent = []
+    sent = Posts()
 
     def urlopen(request, timeout):
+        if request.get_method() == 'GET':
+            sent.reads.append(request.full_url)
+            return FakeResponse(sent.pages.pop(0) if sent.pages else {'feedback': [], 'more': False})
         sent.append({'url': request.full_url, 'auth': request.get_header('Authorization'),
                      'envelope': json.loads(request.data)})
-        return FakeResponse()
+        return FakeResponse({'id': '01x', 'channel': 'reminders'})
 
     monkeypatch.setattr(r, 'INBOX', dict(INBOX))
     monkeypatch.setattr(r.urllib.request, 'urlopen', urlopen)
@@ -570,7 +589,7 @@ def test_load_inbox_defaults_and_env(monkeypatch):
     monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
     assert r.load_inbox({'inbox': {}}) == {
         'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders',
-        'error_channel': 'reminders', 'priority': None}
+        'error_channel': 'reminders', 'priority': None, 'feedback': True}
 
 
 def test_load_inbox_config_beats_env(monkeypatch):
@@ -585,6 +604,7 @@ def test_load_inbox_config_beats_env(monkeypatch):
     {'url': 'https://a.example', 'token': 'inb_x', 'channel': 'Bad Name'},
     {'url': 'https://a.example', 'token': 'inb_x', 'priority': 9},
     {'url': 'https://a.example', 'token': 'inb_x', 'error_channel': 'Ops!'},
+    {'url': 'https://a.example', 'token': 'inb_x', 'feedback': 'yes'},
     {'url': 'https://a.example', 'token': 'inb_x', 'chanel': 'typo'},
     'https://a.example',
 ])
@@ -605,7 +625,10 @@ def test_reminder_posts_to_inbox(monkeypatch, posts, notifications):
     assert post['auth'] == 'Bearer inb_test'
     assert post['envelope'] == {
         'title': 'Dentist', 'body': 'Call first', 'level': 'info',
-        'key': r.message_key('reminder', 'dentist'), 'meta': {'due': '2026-06-10'},
+        'tags': {'state': ['due'], 'schedule': ['once']},
+        'key': r.occurrence_key('dentist', datetime.date(2026, 6, 10)),
+        'meta': {'due': '2026-06-10'},
+        'feedback': {'choices': ['done']},
     }
 
 
@@ -617,7 +640,8 @@ def test_late_refire_is_a_warning_with_the_same_key(monkeypatch, posts):
     envelope = posts[0]['envelope']
     assert envelope['level'] == 'warning'
     assert envelope['meta'] == {'due': '2026-06-10', 'late': True}
-    assert envelope['key'] == r.message_key('reminder', 'dentist')
+    assert envelope['key'] == r.occurrence_key('dentist', datetime.date(2026, 6, 10))
+    assert envelope['tags']['state'] == ['late']
     assert 'body' not in envelope
 
 
@@ -637,7 +661,7 @@ def test_reminder_priority_link_and_tags_are_sent(monkeypatch, posts):
     envelope = posts[0]['envelope']
     assert envelope['priority'] == 5  # the reminder's own beats the inbox default
     assert envelope['links'] == [{'url': 'https://bank.example/pay'}]
-    assert envelope['tags'] == ['money', 'home']
+    assert envelope['tags'] == {'state': ['due'], 'schedule': ['once'], '': ['money', 'home']}
 
 
 def test_early_notice_is_quiet(monkeypatch, posts):
@@ -679,7 +703,7 @@ def test_desktop_gets_urgency_and_link(monkeypatch, notifications):
 
 @pytest.mark.parametrize('fields', [
     {'priority': 0}, {'priority': 6}, {'link': 'ftp://x.example'}, {'link': 'not a url'},
-    {'tags': ['two words']}, {'tags': ['x' * 33]}, {'tags': [str(i) for i in range(11)]},
+    {'tags': ['two words']}, {'tags': ['x' * 33]}, {'tags': [str(i) for i in range(9)]},
 ])
 def test_bad_new_fields_are_rejected(fields):
     with pytest.raises(r.ValidationError):
@@ -753,3 +777,160 @@ def test_early_refire_before_due_is_not_late(monkeypatch, notifications):
     r.check_reminders([reminder], state, {}, 'test')
     assert notifications == [('Dentist', '2026-06-13')]
     assert notifications.urgencies == ['low']
+
+
+# --- tag groups ---
+
+@pytest.mark.parametrize('fields,kind', [
+    ({'next': datetime.date(2026, 6, 10)}, 'once'),
+    ({'last': datetime.date(2026, 6, 1), 'freq': '1w'}, 'recurring'),
+    ({'weekly': 'mon'}, 'weekly'),
+    ({'monthly': 1}, 'monthly'),
+    ({'yearly': '06-10'}, 'yearly'),
+])
+def test_schedule_kind(fields, kind):
+    assert r.schedule_kind(r.Reminder(name='X', **fields)) == kind
+
+
+@pytest.mark.parametrize('early,late,state', [(True, False, 'early'), (False, True, 'late'),
+                                              (False, False, 'due')])
+def test_notice_tags_state(early, late, state):
+    reminder = r.Reminder(name='X', next=datetime.date(2026, 6, 10))
+    assert r.notice_tags(reminder, early, late) == {'state': [state], 'schedule': ['once']}
+
+
+def test_errors_carry_no_tags_or_feedback(posts):
+    r.report_file_error('/x.yaml', OSError('gone'), {})
+    envelope = posts[0]['envelope']
+    assert 'tags' not in envelope and 'feedback' not in envelope
+
+
+def test_feedback_off_asks_nothing(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    r.INBOX['feedback'] = False
+    r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 6, 10))], {}, {}, 'test')
+    assert 'feedback' not in posts[0]['envelope']
+
+
+# --- feedback: done from the inbox ---
+
+def test_occurrence_key_names_the_due_date():
+    key = r.occurrence_key('dentist', datetime.datetime(2026, 6, 10, 9, 30))
+    assert key == r.message_key('reminder', 'dentist') + '-20260610093000'
+    assert len(key) <= 64
+
+
+def answer(seq, key, choice='done', at='2026-06-11T09:15:00Z', message=None):
+    return {'seq': seq, 'message': message or f'm{seq}', 'channel': 'reminders', 'key': key,
+            'title': 'x', 'source': 'reminders', 'choice': choice, 'note': None, 'at': at}
+
+
+@pytest.fixture
+def utc(monkeypatch):
+    """Local time is UTC, so an answer's `at` maps to the same wall clock."""
+    monkeypatch.setenv('TZ', 'UTC')
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_done_answer_bumps_a_recurring_reminder(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)  # water: last 2026-04-28, freq 1w → due 2026-05-05
+    key = r.occurrence_key('water-the-plants', datetime.date(2026, 5, 5))
+    posts.pages = [{'feedback': [answer(7, key)], 'more': False}]
+    r.sync_feedback({'paths': [str(path)]}, {})
+    parsed = yaml.safe_load(path.read_text())
+    assert parsed[0]['last'] == datetime.date(2026, 6, 11)  # the day it was answered
+    assert parsed[1]['last'] == datetime.date(2026, 1, 1)
+    assert r.load_cursor() == 7
+    assert posts.reads == ['https://inbox.example/feedback?after=0&limit=500']
+
+
+def test_done_answer_for_an_hourly_reminder_uses_the_answer_time(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 11), hour=12)
+    path = tmp_path / 'reminders.yaml'
+    path.write_text('- name: "Stretch"\n  last: 2026-06-11T08:00:00\n  freq: 4h\n')
+    key = r.occurrence_key('stretch', datetime.datetime(2026, 6, 11, 12, 0))
+    posts.pages = [{'feedback': [answer(1, key, at='2026-06-11T12:20:05.000Z')], 'more': False}]
+    r.sync_feedback({'paths': [str(path)]}, {})
+    assert 'last: 2026-06-11T12:20:05' in path.read_text()
+
+
+def test_done_answer_silences_a_one_time_reminder(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text('- name: "Dentist"\n  next: 2026-06-10\n')
+    key = r.occurrence_key('dentist', datetime.date(2026, 6, 10))
+    posts.pages = [{'feedback': [answer(3, key)], 'more': False}]
+    state = {}
+    r.sync_feedback({'paths': [str(path)]}, state)
+    assert state['dentist']['done'] is True
+    assert r.load_state()['dentist']['done'] is True  # saved before the cursor moves on
+    # and the run that follows doesn't notify it again
+    r.check_reminders(r.read_reminders(str(path)), state, {}, str(path))
+    assert posts == []
+
+
+def test_answer_for_an_earlier_occurrence_is_ignored(monkeypatch, tmp_path, posts, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    key = r.occurrence_key('water-the-plants', datetime.date(2026, 4, 28))
+    posts.pages = [{'feedback': [answer(9, key)], 'more': False}]
+    r.sync_feedback({'paths': [str(path)]}, {})
+    assert path.read_text() == SAMPLE
+    assert r.load_cursor() == 9
+
+
+@pytest.mark.parametrize('records', [
+    # cleared after it was answered: the latest record per message wins
+    [answer(1, 'K', message='m'), answer(2, 'K', choice=None, message='m')],
+    [answer(1, 'K', choice='snooze')],
+    [answer(1, 'reminder-unknown-20260505')],
+    [answer(1, 'pb-something-else')],
+])
+def test_other_answers_change_nothing(monkeypatch, tmp_path, posts, records, utc):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    key = r.occurrence_key('water-the-plants', datetime.date(2026, 5, 5))
+    for record in records:
+        record['key'] = key if record['key'] == 'K' else record['key']
+    posts.pages = [{'feedback': records, 'more': False}]
+    r.sync_feedback({'paths': [str(path)]}, {})
+    assert path.read_text() == SAMPLE
+
+
+def test_feedback_is_read_page_by_page_from_the_cursor(monkeypatch, tmp_path, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    r.save_cursor(4)
+    posts.pages = [{'feedback': [answer(5, 'x', choice=None)], 'more': True},
+                   {'feedback': [answer(6, 'y', choice=None)], 'more': False}]
+    r.sync_feedback({'paths': []}, {})
+    assert posts.reads == ['https://inbox.example/feedback?after=4&limit=500',
+                           'https://inbox.example/feedback?after=5&limit=500']
+    assert r.load_cursor() == 6
+
+
+def test_unreachable_feedback_warns_and_keeps_the_cursor(monkeypatch, posts):
+    r.save_cursor(4)
+    monkeypatch.setattr(r.urllib.request, 'urlopen', failing_urlopen(r.urllib.error.URLError('down')))
+    r.sync_feedback({'paths': []}, {})
+    assert len(r.WARNINGS) == 1
+    assert r.load_cursor() == 4
+
+
+def test_refused_feedback_raises(monkeypatch, posts):
+    monkeypatch.setattr(r.urllib.request, 'urlopen', failing_urlopen(http_error(401)))
+    with pytest.raises(r.InboxError):
+        r.sync_feedback({'paths': []}, {})
+
+
+def test_bump_last_missing_entry_raises(tmp_path):
+    path = tmp_path / 'reminders.yaml'
+    path.write_text(SAMPLE)
+    with pytest.raises(LookupError):
+        r.bump_last(str(path), 'nope', '2026-06-11')

@@ -145,8 +145,8 @@ class Reminder(BaseModel):
             return v
         if isinstance(v, str):
             v = [v]
-        if not isinstance(v, list) or len(v) > 10:
-            raise ValueError("tags must be a list of up to 10 words")
+        if not isinstance(v, list) or len(v) > 8:
+            raise ValueError("tags must be a list of up to 8 words")
         tags = []
         for tag in v:
             tag = str(tag).strip()
@@ -196,6 +196,8 @@ paths:
 #   channel: reminders
 #   token: inb_...
 #   priority: 3
+#   error_channel: ops  # file and config errors, instead of `channel`
+#   feedback: true      # offer a `done` answer that completes the reminder
     '''
 
     with open(config_file, 'w') as f:
@@ -304,12 +306,15 @@ def read_reminders(file_path: str) -> list:
 
 def send_notification(title: str, body: str | None = None, *, due=None, late: bool = False,
                       key: str | None = None, level: str = 'info', priority: int | None = None,
-                      link: str | None = None, tags: list | None = None) -> None:
+                      link: str | None = None, tags: dict | list | None = None,
+                      ask_done: bool = False) -> None:
     """Deliver one notification: to the inbox when configured, else notify-send.
-    Errors (level 'error') go to the inbox's error channel."""
+    Errors (level 'error') go to the inbox's error channel. `ask_done` offers
+    the inbox's `done` feedback choice, read back by `sync_feedback`."""
     if INBOX:
         post_to_inbox(INBOX, title, body, due=due, late=late, key=key, level=level,
                       priority=priority, link=link, tags=tags,
+                      feedback=ask_done and INBOX['feedback'],
                       channel=INBOX['error_channel'] if level == 'error' else None)
     else:
         text = _desktop_text(body, due, late)
@@ -356,7 +361,7 @@ def load_inbox(config: dict) -> dict | None:
         return None
     if not isinstance(block, dict):
         raise ValueError("inbox must be a mapping with url, channel and token")
-    unknown = set(block) - {'url', 'token', 'channel', 'error_channel', 'priority'}
+    unknown = set(block) - {'url', 'token', 'channel', 'error_channel', 'priority', 'feedback'}
     if unknown:
         raise ValueError(f"inbox: unknown keys {sorted(unknown)}")
     url = str(block.get('url') or os.getenv('INBOX_URL', '')).rstrip('/')
@@ -374,8 +379,11 @@ def load_inbox(config: dict) -> dict | None:
     if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)
                                  or not 1 <= priority <= 5):
         raise ValueError(f"inbox: priority must be an integer 1-5, got {priority!r}")
+    feedback = block.get('feedback', True)
+    if not isinstance(feedback, bool):
+        raise ValueError(f"inbox: feedback must be true or false, got {feedback!r}")
     return {'url': url, 'token': token, 'channel': channel, 'error_channel': error_channel,
-            'priority': priority}
+            'priority': priority, 'feedback': feedback}
 
 def _cut_bytes(text: str, limit: int) -> str:
     encoded = text.encode()
@@ -386,7 +394,7 @@ def _cut_bytes(text: str, limit: int) -> str:
 def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None,
                    late: bool = False, key: str | None = None, level: str = 'info',
                    priority: int | None = None, link: str | None = None,
-                   tags: list | None = None) -> dict:
+                   tags: dict | list | None = None, feedback: bool = False) -> dict:
     envelope = {
         'title': title if len(title) <= 250 else title[:249] + '…',
         'body': _cut_bytes(body, 32 * 1024) if body else None,
@@ -396,25 +404,29 @@ def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None
         'links': [{'url': link}] if link else None,
         'key': key,
         'meta': {'due': str(due), **({'late': True} if late else {})} if due is not None else None,
+        'feedback': {'choices': [DONE_CHOICE]} if feedback else None,
     }
     return {k: v for k, v in envelope.items() if v is not None}
 
 def post_to_inbox(inbox: dict, title: str, body: str | None = None, *,
                   channel: str | None = None, **kwargs) -> None:
     envelope = inbox_envelope(inbox, title, body, **kwargs)
+    inbox_request(inbox, f"/{channel or inbox['channel']}", envelope)
+
+def inbox_request(inbox: dict, path: str, payload: dict | None = None) -> dict:
+    """POST `payload` (or GET, without one) to the inbox; the JSON answer."""
+    headers = {'Authorization': f"Bearer {inbox['token']}", 'User-Agent': 'reminders'}
+    if payload is not None:
+        headers['Content-Type'] = 'application/json'
     request = urllib.request.Request(
-        f"{inbox['url']}/{channel or inbox['channel']}",
-        data=json.dumps(envelope).encode(),
-        method='POST',
-        headers={
-            'Authorization': f"Bearer {inbox['token']}",
-            'Content-Type': 'application/json',
-            'User-Agent': 'reminders',
-        },
+        f"{inbox['url']}{path}",
+        data=json.dumps(payload).encode() if payload is not None else None,
+        method='POST' if payload is not None else 'GET',
+        headers=headers,
     )
     try:
-        with urllib.request.urlopen(request, timeout=INBOX_TIMEOUT):
-            return
+        with urllib.request.urlopen(request, timeout=INBOX_TIMEOUT) as response:
+            raw = response.read()
     except urllib.error.HTTPError as e:
         try:
             data = json.loads(e.read() or b'{}')
@@ -425,10 +437,99 @@ def post_to_inbox(inbox: dict, title: str, body: str | None = None, *,
         raise InboxError(f"inbox answered {e.code}" + (f": {reason}" if reason else ''), transient)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise InboxError(f"inbox unreachable: {getattr(e, 'reason', e)}", transient=True)
+    try:
+        data = json.loads(raw or b'{}')
+    except ValueError:
+        raise InboxError(f"inbox answered {path} with something other than JSON")
+    if not isinstance(data, dict):
+        raise InboxError(f"inbox answered {path} with unexpected JSON")
+    return data
 
 def message_key(prefix: str, ident: str) -> str:
     """A stable inbox key (at most 64 chars): a re-post replaces the earlier message."""
     return f"{prefix}-{hashlib.sha256(ident.encode()).hexdigest()[:32]}"
+
+def occurrence_key(reminder_id: str, due) -> str:
+    """The inbox key of one occurrence of a reminder: re-notifications of it
+    replace each other, and a `done` answer names exactly which one it completes."""
+    return f"{message_key('reminder', reminder_id)}-{_due_digits(due)}"
+
+def _due_digits(due) -> str:
+    """A due date or date-time as digits only: 2026-12-10 → 20261210."""
+    return re.sub(r'\D', '', str(due))
+
+# --- feedback: completing reminders from the inbox ---
+
+DONE_CHOICE = 'done'
+
+def _cursor_file() -> Path:
+    return DATA_DIR / 'feedback.json'
+
+def load_cursor() -> int:
+    try:
+        return int(json.loads(_cursor_file().read_text())['after'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+def save_cursor(after: int) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _cursor_file().write_text(json.dumps({'after': after}))
+
+def fetch_feedback(inbox: dict, after: int) -> tuple[list, int]:
+    """Every answer newer than `after`, oldest first, and the new cursor."""
+    answers = []
+    while True:
+        data = inbox_request(inbox, f"/feedback?after={after}&limit=500")
+        records = data.get('feedback') or []
+        for record in records:
+            answers.append(record)
+            after = max(after, int(record['seq']))
+        if not data.get('more') or not records:
+            return answers, after
+
+def _answer_time(record: dict) -> datetime.datetime:
+    """When the owner answered, in local time (naive, like NOW)."""
+    try:
+        return datetime.datetime.fromisoformat(record['at']).astimezone().replace(tzinfo=None)
+    except (KeyError, TypeError, ValueError):
+        return NOW
+
+def sync_feedback(config: dict, state: dict) -> None:
+    """Complete the reminders the owner answered `done` in the inbox, as
+    `reminders done` would. An answer counts only for the occurrence its
+    message was about: one for an earlier occurrence is ignored."""
+    try:
+        answers, after = fetch_feedback(INBOX, load_cursor())
+    except InboxError as e:
+        if not e.transient:
+            raise
+        warn(f"cannot read feedback: {e}")
+        return
+    # An answer can change; the latest record per message is its answer.
+    latest = {}
+    for record in answers:
+        latest[record.get('message') or record.get('key')] = record
+    done = [r for r in latest.values()
+            if r.get('choice') == DONE_CHOICE and str(r.get('key') or '').startswith('reminder-')]
+    if done:
+        by_key = {}
+        for reminder, path in collect_reminders(config):
+            by_key.setdefault(message_key('reminder', slugify(reminder.name)), (reminder, path))
+        for record in done:
+            base, _, due = record['key'].rpartition('-')
+            found = by_key.get(base)
+            if found is None:
+                continue  # the reminder is gone or renamed
+            reminder, path = found
+            try:
+                _, next_date = get_trigger_date(reminder)
+                if next_date is None or _due_digits(next_date) != due:
+                    continue  # answered an earlier occurrence
+                print(f"{apply_done(reminder, path, _answer_time(record), state)} (from the inbox)")
+            except (LookupError, OSError) as e:
+                warn(f"cannot complete {reminder.name!r} from the inbox: {e}")
+        save_state(state)
+    save_cursor(after)
 
 def _clamp_date(year: int, month: int, day: int) -> datetime.date:
     return datetime.date(year, month, min(day, calendar.monthrange(year, month)[1]))
@@ -495,6 +596,24 @@ def notice_priority(reminder: 'Reminder', early: bool, late: bool) -> int | None
         return min(base + 1, 5)
     return base
 
+def schedule_kind(reminder: 'Reminder') -> str:
+    if reminder.next is not None:
+        return 'once'
+    if reminder.last is not None:
+        return 'recurring'
+    return next(k for k in ('weekly', 'monthly', 'yearly') if getattr(reminder, k) is not None)
+
+def notice_tags(reminder: 'Reminder', early: bool, late: bool) -> dict:
+    """The inbox's tag groups: `state` and `schedule` to filter the channel by,
+    and the reminder's own tags in no group."""
+    tags = {
+        'state': ['early' if early else 'late' if late else 'due'],
+        'schedule': [schedule_kind(reminder)],
+    }
+    if reminder.tags:
+        tags[''] = list(reminder.tags)
+    return tags
+
 def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     name = reminder.name
     reminder_id = slugify(name)
@@ -521,9 +640,10 @@ def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     is_early = NOW < _as_datetime(next_date)
     is_late = bool(entry and entry['target_date'] == target_date) and not is_early
     send_notification(name, reminder.desc, due=next_date, late=is_late,
-                      key=message_key('reminder', reminder_id),
+                      key=occurrence_key(reminder_id, next_date),
                       priority=notice_priority(reminder, is_early, is_late),
-                      link=reminder.link, tags=reminder.tags)
+                      link=reminder.link, tags=notice_tags(reminder, is_early, is_late),
+                      ask_done=True)
     state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
 
 def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> None:
@@ -663,32 +783,40 @@ def bump_last(file_path: str, name: str, new_last: str) -> None:
         with open(file_path, 'w') as f:
             f.writelines(lines)
         return
-    sys.exit(f"reminders: could not locate {name!r} in {file_path}")
+    raise LookupError(f"could not locate {name!r} in {file_path}")
 
-def complete_reminder(reminder: 'Reminder', file_path: str) -> None:
+def apply_done(reminder: 'Reminder', file_path: str, when: datetime.datetime, state: dict) -> str:
+    """Complete a reminder as of `when`: bump a recurring one's `last` in its
+    file, or mark the current occurrence of another done in `state`. Returns
+    what was done. Raises LookupError when the entry can't be found."""
     name = reminder.name
     if reminder.freq:
         freq = reminder.freq.strip()
         if freq.endswith('h'):
-            new_last = NOW.strftime('%Y-%m-%dT%H:%M:%S')
-            next_due = calc_next_date(NOW, freq)
+            new_last = when.strftime('%Y-%m-%dT%H:%M:%S')
+            next_due = calc_next_date(when, freq)
         else:
-            new_last = TODAY.isoformat()
-            next_due = calc_next_date(TODAY, freq)
+            new_last = when.date().isoformat()
+            next_due = calc_next_date(when.date(), freq)
         bump_last(file_path, name, new_last)
-        print(f"{name}: last → {new_last} (next due {next_due})")
-        return
+        return f"{name}: last → {new_last} (next due {next_due})"
 
-    trigger_date, next_date = get_trigger_date(reminder)
+    _, next_date = get_trigger_date(reminder)
     if next_date is None:
-        sys.exit(f"reminders: {name!r} has no schedule to complete")
-    state = load_state()
+        raise LookupError(f"{name!r} has no schedule to complete")
     state[slugify(name)] = {'last_notified': NOW, 'target_date': str(next_date), 'done': True}
-    save_state(state)
     if reminder.next is not None:
-        print(f"{name}: silenced; remove the entry from {file_path} when convenient")
-    else:
-        print(f"{name}: done for {next_date}")
+        return f"{name}: silenced; remove the entry from {file_path} when convenient"
+    return f"{name}: done for {next_date}"
+
+def complete_reminder(reminder: 'Reminder', file_path: str) -> None:
+    state = load_state()
+    try:
+        message = apply_done(reminder, file_path, NOW, state)
+    except LookupError as e:
+        sys.exit(f"reminders: {e}")
+    save_state(state)
+    print(message)
 
 def collect_reminders(config: dict) -> list:
     """All (reminder, path) pairs that loaded and validated cleanly."""
@@ -811,6 +939,8 @@ def main():
     seen = {}
 
     try:
+        if INBOX and INBOX['feedback']:
+            sync_feedback(config, state)
         for path in config['paths']:
             full_path = os.path.expanduser(path)
             try:

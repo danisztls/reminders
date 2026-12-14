@@ -69,11 +69,16 @@ inbox:
   url: https://inbox.example.org
   channel: reminders # the default
   error_channel: ops # optional: file and config errors go here instead of `channel`
+  feedback: true # the default: messages offer a `done` answer (see below)
   token: inb_... # or set INBOX_TOKEN
   priority: 3 # optional, 1-5
 ```
 
-`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a stable `key`, so a late re-notification replaces the earlier message and comes in as a warning. File and config errors are posted as errors, to `error_channel` when set. A reminder's own `priority`, `link` and `tags` go into its message; without a `priority` it uses the block's, and an `early` notice is sent quietly (at most 2) while a late re-notification goes one step louder.
+`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a `key` for that occurrence, so a late re-notification replaces the earlier message and comes in as a warning, while the next occurrence is a new message. File and config errors are posted as errors, to `error_channel` when set. A reminder's own `priority`, `link` and `tags` go into its message; without a `priority` it uses the block's, and an `early` notice is sent quietly (at most 2) while a late re-notification goes one step louder.
+
+Messages carry tags in groups the inbox can filter a channel by: `state` (`early`, `due` or `late`) and `schedule` (`once`, `recurring`, `weekly`, `monthly` or `yearly`), with the reminder's own `tags` in no group.
+
+**Done from the inbox:** each message offers a `done` answer. On every run, `reminders` first reads the answers back (`GET /feedback`) and completes each reminder answered `done`, exactly as `reminders done` would, as of when you answered: a recurring reminder's `last:` is bumped in its file, any other has its occurrence marked done. An answer only counts for the occurrence its message was about, so a stale one never completes a later occurrence; changing or clearing an answer afterwards doesn't undo it. The position read up to is kept in `$XDG_DATA_HOME/reminders/feedback.json`. Set `feedback: false` to send messages without the answer and skip reading them.
 
 A reminder the inbox didn't take isn't recorded as notified, so the next run tries again. A network failure, rate limit or server error just ends the run with a message on stderr; any other refusal (a bad token, an unknown channel) is a critical error, reported to the desktop when the inbox won't take it either.
 
@@ -121,7 +126,7 @@ reminders --config /path/to/config.yaml
 
 Uses an alternate config file (works with all commands).
 
-The hourly check never modifies your reminder files — only `reminders done` edits them, and only the matched `last:` line.
+The hourly check never modifies your reminder files, except to apply a `done` answered in the inbox — only that and `reminders done` edit them, and only the matched `last:` line.
 
 Notification state (which occurrences have already been announced) lives in `$XDG_DATA_HOME/reminders/state.json` and is pruned of stale entries automatically. Deleting it is harmless — it only means already-notified reminders may notify once more.
 

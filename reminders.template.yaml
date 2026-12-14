@@ -12,7 +12,8 @@
 #                        is sent at most at 2; a late re-notification one step up.
 #   link     (optional)  An http(s) URL: the inbox message's link, or a line under
 #                        the desktop notification's text.
-#   tags     (optional)  Up to 10 single words of up to 32 characters (inbox only).
+#   tags     (optional)  Up to 8 single words of up to 32 characters (inbox only;
+#                        reminders adds its own `state` and `schedule` tags).
 #
 # Triggers — set exactly one:
 #   next            One-time. A date (YYYY-MM-DD) or a date-time
