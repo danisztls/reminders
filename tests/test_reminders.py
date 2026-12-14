@@ -1182,3 +1182,35 @@ def test_own_command(monkeypatch, tmp_path):
     monkeypatch.setattr(r.sys, 'argv', ['reminders.py'])
     monkeypatch.chdir(tmp_path)
     assert r.own_command() == [r.sys.executable, str(tmp_path / 'reminders.py')]
+
+
+# --- invalid entries ---
+
+BAD = '- name: "Cycle batteries"\n  freq: 6m\n  next: 2025-03-29\n'
+
+
+def test_invalid_entries_go_to_the_error_channel(monkeypatch, tmp_path, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 12))
+    run(monkeypatch, tmp_path, {'a.yaml': RENT + BAD}, error_channel='errors', schedule=False)
+    errors = [p for p in posts if p['url'] == 'https://inbox.example/errors']
+    assert len(errors) == 1
+    envelope = errors[0]['envelope']
+    assert envelope['title'] == 'Reminders: invalid entry'
+    assert envelope['level'] == 'error'
+    assert envelope['body'].startswith("'Cycle batteries': Value error, 'freq' requires 'last'")
+    assert envelope['body'].endswith(f"Skipped in {tmp_path / 'a.yaml'}")
+
+
+def test_invalid_entries_notify_daily_or_when_they_change(monkeypatch, tmp_path, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 12), hour=9)
+    run(monkeypatch, tmp_path, {'a.yaml': BAD}, schedule=False)
+    freeze(monkeypatch, datetime.date(2026, 6, 12), hour=10)
+    run(monkeypatch, tmp_path, {'a.yaml': None}, schedule=False)
+    assert len(posts) == 1
+    run(monkeypatch, tmp_path, {'a.yaml': BAD + BAD.replace('Cycle', 'Rotate')}, schedule=False)
+    assert posts[-1]['envelope']['title'] == 'Reminders: 2 invalid entries'
+    freeze(monkeypatch, datetime.date(2026, 6, 13), hour=10)
+    run(monkeypatch, tmp_path, {'a.yaml': None}, schedule=False)
+    assert len(posts) == 3
+    run(monkeypatch, tmp_path, {'a.yaml': RENT}, schedule=False)  # fixed: forgotten
+    assert not any(k.startswith('_invalid:') for k in r.load_state())

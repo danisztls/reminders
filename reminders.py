@@ -198,7 +198,7 @@ paths:
 #   channel: reminders
 #   token: inb_...
 #   priority: 3
-#   error_channel: ops  # file and config errors, instead of `channel`
+#   error_channel: errors  # file, entry and config errors, instead of `channel`
 #   feedback: true      # offer a `done` answer that completes the reminder
 #   schedule: true      # have the inbox deliver upcoming notices on time
     '''
@@ -757,6 +757,21 @@ def report_file_error(path: str, error: Exception, state: dict) -> None:
                       key=message_key('reminders-file', path))
     state[key] = {'last_notified': NOW, 'target_date': ''}
 
+def report_skipped(path: str, problems: list, state: dict, seen: dict) -> None:
+    """Notify about a file's invalid entries: again when they change, else at
+    most once a day until fixed."""
+    key = f"_invalid:{path}"
+    digest = hashlib.sha256('\n'.join(problems).encode()).hexdigest()[:16]
+    seen[key] = True
+    entry = state.get(key)
+    if entry and entry['target_date'] == digest and entry['last_notified'] + relativedelta(days=1) > NOW:
+        return
+    lines = [p.replace(f" in {path}:", ":").removeprefix("skipping ") for p in problems]
+    title = "Reminders: invalid entry" if len(problems) == 1 else f"Reminders: {len(problems)} invalid entries"
+    send_notification(title, '\n'.join(lines) + f"\n\nSkipped in {path}", level='error',
+                      key=message_key('reminders-entries', path))
+    state[key] = {'last_notified': NOW, 'target_date': digest}
+
 def parse_freq(freq: str) -> relativedelta:
     freq_unit = freq[-1]
     freq_value = int(freq[0:-1])
@@ -1162,6 +1177,7 @@ def main():
                 continue
             if len(WARNINGS) > warned:
                 unsure.add(full_path)  # an entry was skipped
+                report_skipped(full_path, WARNINGS[warned:], state, seen)
             check_reminders(reminders, state, seen, full_path,
                             plan if INBOX and INBOX['schedule'] else None)
         if plan is not None:
