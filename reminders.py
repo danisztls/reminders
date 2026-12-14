@@ -198,7 +198,7 @@ paths:
 #   channel: reminders
 #   token: inb_...
 #   priority: 3
-#   error_channel: errors  # file, entry and config errors, instead of `channel`
+#   error_channel: reminders-ops  # file, entry and config errors, instead of `channel`
 #   feedback: true      # offer a `done` answer that completes the reminder
 #   schedule: true      # have the inbox deliver upcoming notices on time
     '''

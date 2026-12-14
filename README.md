@@ -60,7 +60,7 @@ paths:
 inbox:
   url: https://inbox.example.org
   channel: reminders # the default
-  error_channel: errors # optional: file, entry and config errors go here instead of `channel`
+  error_channel: reminders-ops # optional: file, entry and config errors go here instead of `channel`
   feedback: true # the default: messages offer a `done` answer (see below)
   schedule: true # the default: the inbox delivers upcoming notices on time (see below)
   token: inb_... # or set INBOX_TOKEN
