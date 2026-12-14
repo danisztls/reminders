@@ -68,11 +68,12 @@ paths:
 inbox:
   url: https://inbox.example.org
   channel: reminders # the default
+  error_channel: ops # optional: file and config errors go here instead of `channel`
   token: inb_... # or set INBOX_TOKEN
   priority: 3 # optional, 1-5
 ```
 
-`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a stable `key`, so a late re-notification replaces the earlier message and comes in as a warning. File and config errors are posted as errors.
+`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a stable `key`, so a late re-notification replaces the earlier message and comes in as a warning. File and config errors are posted as errors, to `error_channel` when set. A reminder's own `priority`, `link` and `tags` go into its message; without a `priority` it uses the block's, and an `early` notice is sent quietly (at most 2) while a late re-notification goes one step louder.
 
 A reminder the inbox didn't take isn't recorded as notified, so the next run tries again. A network failure, rate limit or server error just ends the run with a message on stderr; any other refusal (a bad token, an unknown channel) is a critical error, reported to the desktop when the inbox won't take it either.
 
@@ -86,7 +87,7 @@ Each reminder file is a YAML list of entries. The annotated **[`reminders.templa
   next: 2026-06-15
 ```
 
-Every entry needs a `name` and exactly one trigger — `next` (one-time), `last` + `freq` (recurring), `yearly`, `monthly`, or `weekly` — plus optional `desc` and `early`. See the template for the full field reference and worked examples of each.
+Every entry needs a `name` and exactly one trigger — `next` (one-time), `last` + `freq` (recurring), `yearly`, `monthly`, or `weekly` — plus optional `desc`, `early`, `priority` (1–5), `link` and `tags`. See the template for the full field reference and worked examples of each.
 
 ## Usage
 

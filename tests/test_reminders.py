@@ -22,10 +22,22 @@ def freeze(monkeypatch, today: datetime.date, hour: int = 12):
     monkeypatch.setattr(r, 'NOW', datetime.datetime(today.year, today.month, today.day, hour, 0))
 
 
+class Sent(list):
+    """Desktop notifications as (summary, body), with their urgencies alongside."""
+    def __init__(self):
+        super().__init__()
+        self.urgencies = []
+
+
 @pytest.fixture
 def notifications(monkeypatch):
-    sent = []
-    monkeypatch.setattr(r, 'notify_desktop', lambda summary, body: sent.append((summary, body)))
+    sent = Sent()
+
+    def notify(summary, body, urgency=None):
+        sent.append((summary, body))
+        sent.urgencies.append(urgency)
+
+    monkeypatch.setattr(r, 'notify_desktop', notify)
     return sent
 
 
@@ -512,7 +524,8 @@ def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
 
 # --- inbox ---
 
-INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders', 'priority': None}
+INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders',
+         'error_channel': 'reminders', 'priority': None}
 
 
 class FakeResponse:
@@ -556,7 +569,8 @@ def test_load_inbox_defaults_and_env(monkeypatch):
     monkeypatch.setenv('INBOX_URL', 'https://inbox.example/')
     monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
     assert r.load_inbox({'inbox': {}}) == {
-        'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders', 'priority': None}
+        'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders',
+        'error_channel': 'reminders', 'priority': None}
 
 
 def test_load_inbox_config_beats_env(monkeypatch):
@@ -570,6 +584,7 @@ def test_load_inbox_config_beats_env(monkeypatch):
     {'url': 'https://a.example'},  # no token
     {'url': 'https://a.example', 'token': 'inb_x', 'channel': 'Bad Name'},
     {'url': 'https://a.example', 'token': 'inb_x', 'priority': 9},
+    {'url': 'https://a.example', 'token': 'inb_x', 'error_channel': 'Ops!'},
     {'url': 'https://a.example', 'token': 'inb_x', 'chanel': 'typo'},
     'https://a.example',
 ])
@@ -611,6 +626,78 @@ def test_inbox_priority_is_sent(monkeypatch, posts):
     r.INBOX['priority'] = 4
     r.check_reminders([r.Reminder(name='X', next=datetime.date(2026, 6, 10))], {}, {}, 'test')
     assert posts[0]['envelope']['priority'] == 4
+
+
+def test_reminder_priority_link_and_tags_are_sent(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    r.INBOX['priority'] = 2
+    reminder = r.Reminder(name='Pay rent', next=datetime.date(2026, 6, 10), priority=5,
+                          link='https://bank.example/pay', tags=['money', 'home'])
+    r.check_reminders([reminder], {}, {}, 'test')
+    envelope = posts[0]['envelope']
+    assert envelope['priority'] == 5  # the reminder's own beats the inbox default
+    assert envelope['links'] == [{'url': 'https://bank.example/pay'}]
+    assert envelope['tags'] == ['money', 'home']
+
+
+def test_early_notice_is_quiet(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    reminder = r.Reminder(name='Dentist', next=datetime.date(2026, 6, 13), early='3d', priority=4)
+    r.check_reminders([reminder], {}, {}, 'test')
+    assert posts[0]['envelope']['priority'] == 2
+
+
+def test_late_refire_is_one_step_louder(monkeypatch, posts):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(days=2),
+                         'target_date': '2026-06-10', 'done': False}}
+    r.check_reminders([r.Reminder(name='Dentist', next=datetime.date(2026, 6, 10))], state, {}, 'test')
+    assert posts[0]['envelope']['priority'] == 4
+
+
+@pytest.mark.parametrize('priority,early,late,expected', [
+    (None, False, False, None),  # nothing set: the notifier's default
+    (None, True, False, 2),
+    (None, False, True, 4),
+    (1, True, False, 1),  # early never makes it louder
+    (5, False, True, 5),  # capped
+    (3, False, False, 3),
+])
+def test_notice_priority(priority, early, late, expected):
+    reminder = r.Reminder(name='X', next=datetime.date(2026, 6, 10), priority=priority)
+    assert r.notice_priority(reminder, early, late) == expected
+
+
+def test_desktop_gets_urgency_and_link(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    reminder = r.Reminder(name='Pay rent', next=datetime.date(2026, 6, 10), priority=5,
+                          link='https://bank.example/pay')
+    r.check_reminders([reminder], {}, {}, 'test')
+    assert notifications == [('Pay rent', '2026-06-10\nhttps://bank.example/pay')]
+    assert notifications.urgencies == ['critical']
+
+
+@pytest.mark.parametrize('fields', [
+    {'priority': 0}, {'priority': 6}, {'link': 'ftp://x.example'}, {'link': 'not a url'},
+    {'tags': ['two words']}, {'tags': ['x' * 33]}, {'tags': [str(i) for i in range(11)]},
+])
+def test_bad_new_fields_are_rejected(fields):
+    with pytest.raises(r.ValidationError):
+        r.Reminder(name='X', next=datetime.date(2026, 6, 10), **fields)
+
+
+def test_tags_accept_a_single_word_and_drop_repeats():
+    assert r.Reminder(name='X', next=datetime.date(2026, 6, 10), tags='home').tags == ['home']
+    assert r.Reminder(name='X', next=datetime.date(2026, 6, 10), tags=['a', 'a']).tags == ['a']
+
+
+def test_errors_go_to_the_error_channel(monkeypatch, posts):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')
+    r.INBOX['error_channel'] = 'ops'
+    r.report_file_error('/x.yaml', OSError('gone'), {})
+    with pytest.raises(SystemExit):
+        r.fatal('invalid config')
+    assert [p['url'] for p in posts] == ['https://inbox.example/ops'] * 2
 
 
 def test_failed_post_is_not_recorded_and_stops_the_run(monkeypatch, posts):
@@ -656,3 +743,13 @@ def test_long_title_and_body_are_cut(posts):
     envelope = posts[0]['envelope']
     assert len(envelope['title']) == 250
     assert len(envelope['body'].encode()) <= 32 * 1024
+
+
+def test_early_refire_before_due_is_not_late(monkeypatch, notifications):
+    freeze(monkeypatch, datetime.date(2026, 6, 11))
+    state = {'dentist': {'last_notified': r.NOW - datetime.timedelta(days=2),
+                         'target_date': '2026-06-13', 'done': False}}
+    reminder = r.Reminder(name='Dentist', next=datetime.date(2026, 6, 13), early='3d')
+    r.check_reminders([reminder], state, {}, 'test')
+    assert notifications == [('Dentist', '2026-06-13')]
+    assert notifications.urgencies == ['low']

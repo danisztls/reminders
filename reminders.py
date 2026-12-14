@@ -61,7 +61,8 @@ def fatal(msg: str) -> None:
         delivered = False
         if INBOX:
             try:
-                post_to_inbox(INBOX, "Reminders: error", msg, level='error', key='reminders-error')
+                post_to_inbox(INBOX, "Reminders: error", msg, level='error', key='reminders-error',
+                              channel=INBOX['error_channel'])
                 delivered = True
             except Exception:
                 pass  # never let a broken notifier mask the original error
@@ -86,6 +87,9 @@ class Reminder(BaseModel):
     weekly: str | None = None
     monthly: int | None = Field(default=None, ge=1, le=31)
     yearly: str | None = None
+    priority: int | None = Field(default=None, ge=1, le=5)
+    link: str | None = None
+    tags: list[str] | None = None
 
     @field_validator('next', 'last', mode='before')
     @classmethod
@@ -126,6 +130,31 @@ class Reminder(BaseModel):
         if not (1 <= month <= 12 and 1 <= day <= 31):
             raise ValueError(f"yearly out of range: {v!r}")
         return v
+
+    @field_validator('link')
+    @classmethod
+    def _check_link(cls, v):
+        if v is not None and (not re.match(r'^https?://\S+$', v) or len(v) > 2048):
+            raise ValueError(f"link must be an http(s) URL of up to 2048 characters, got {v!r}")
+        return v
+
+    @field_validator('tags', mode='before')
+    @classmethod
+    def _check_tags(cls, v):
+        if v is None:
+            return v
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list) or len(v) > 10:
+            raise ValueError("tags must be a list of up to 10 words")
+        tags = []
+        for tag in v:
+            tag = str(tag).strip()
+            if not re.match(r'^\S{1,32}$', tag):
+                raise ValueError(f"each tag must be one word of up to 32 characters, got {tag!r}")
+            if tag not in tags:
+                tags.append(tag)
+        return tags
 
     @model_validator(mode='after')
     def _check_triggers(self):
@@ -274,12 +303,25 @@ def read_reminders(file_path: str) -> list:
     return reminders
 
 def send_notification(title: str, body: str | None = None, *, due=None, late: bool = False,
-                      key: str | None = None, level: str = 'info') -> None:
-    """Deliver one notification: to the inbox when configured, else notify-send."""
+                      key: str | None = None, level: str = 'info', priority: int | None = None,
+                      link: str | None = None, tags: list | None = None) -> None:
+    """Deliver one notification: to the inbox when configured, else notify-send.
+    Errors (level 'error') go to the inbox's error channel."""
     if INBOX:
-        post_to_inbox(INBOX, title, body, due=due, late=late, key=key, level=level)
+        post_to_inbox(INBOX, title, body, due=due, late=late, key=key, level=level,
+                      priority=priority, link=link, tags=tags,
+                      channel=INBOX['error_channel'] if level == 'error' else None)
     else:
-        notify_desktop(title, _desktop_text(body, due, late))
+        text = _desktop_text(body, due, late)
+        if link:
+            text = f"{text}\n{link}" if text else link
+        notify_desktop(title, text, urgency=_urgency(priority))
+
+def _urgency(priority: int | None) -> str | None:
+    """notify-send's urgency for an inbox priority: 1-2 low, 3-4 normal, 5 critical."""
+    if priority is None:
+        return None
+    return 'low' if priority <= 2 else 'critical' if priority == 5 else 'normal'
 
 def _desktop_text(body: str | None, due, late: bool) -> str:
     if due is None:
@@ -290,8 +332,9 @@ def _desktop_text(body: str | None, due, late: bool) -> str:
         text = str(due)
     return f"{text} [LATE]" if late else text
 
-def notify_desktop(summary: str, body: str) -> None:
-    subprocess.run(['notify-send', summary, body])
+def notify_desktop(summary: str, body: str, urgency: str | None = None) -> None:
+    args = ['notify-send'] + (['--urgency', urgency] if urgency else [])
+    subprocess.run(args + [summary, body])
 
 # --- inbox (see docs/publishing.md in the inbox repo) ---
 
@@ -313,23 +356,26 @@ def load_inbox(config: dict) -> dict | None:
         return None
     if not isinstance(block, dict):
         raise ValueError("inbox must be a mapping with url, channel and token")
-    unknown = set(block) - {'url', 'token', 'channel', 'priority'}
+    unknown = set(block) - {'url', 'token', 'channel', 'error_channel', 'priority'}
     if unknown:
         raise ValueError(f"inbox: unknown keys {sorted(unknown)}")
     url = str(block.get('url') or os.getenv('INBOX_URL', '')).rstrip('/')
     token = str(block.get('token') or os.getenv('INBOX_TOKEN', ''))
     channel = str(block.get('channel') or 'reminders')
+    error_channel = str(block.get('error_channel') or channel)
     priority = block.get('priority')
     if not url.startswith(('https://', 'http://')):
         raise ValueError("inbox needs a url (or INBOX_URL)")
     if not token:
         raise ValueError("inbox needs a token (or INBOX_TOKEN)")
-    if not _CHANNEL_RE.match(channel):
-        raise ValueError(f"inbox: invalid channel name {channel!r}")
+    for name in (channel, error_channel):
+        if not _CHANNEL_RE.match(name):
+            raise ValueError(f"inbox: invalid channel name {name!r}")
     if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)
                                  or not 1 <= priority <= 5):
         raise ValueError(f"inbox: priority must be an integer 1-5, got {priority!r}")
-    return {'url': url, 'token': token, 'channel': channel, 'priority': priority}
+    return {'url': url, 'token': token, 'channel': channel, 'error_channel': error_channel,
+            'priority': priority}
 
 def _cut_bytes(text: str, limit: int) -> str:
     encoded = text.encode()
@@ -338,21 +384,26 @@ def _cut_bytes(text: str, limit: int) -> str:
     return encoded[:limit - 3].decode(errors='ignore') + '…'
 
 def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None,
-                   late: bool = False, key: str | None = None, level: str = 'info') -> dict:
+                   late: bool = False, key: str | None = None, level: str = 'info',
+                   priority: int | None = None, link: str | None = None,
+                   tags: list | None = None) -> dict:
     envelope = {
         'title': title if len(title) <= 250 else title[:249] + '…',
         'body': _cut_bytes(body, 32 * 1024) if body else None,
         'level': 'warning' if late and level == 'info' else level,
-        'priority': inbox.get('priority'),
+        'priority': priority or inbox.get('priority'),
+        'tags': tags or None,
+        'links': [{'url': link}] if link else None,
         'key': key,
         'meta': {'due': str(due), **({'late': True} if late else {})} if due is not None else None,
     }
     return {k: v for k, v in envelope.items() if v is not None}
 
-def post_to_inbox(inbox: dict, title: str, body: str | None = None, **kwargs) -> None:
+def post_to_inbox(inbox: dict, title: str, body: str | None = None, *,
+                  channel: str | None = None, **kwargs) -> None:
     envelope = inbox_envelope(inbox, title, body, **kwargs)
     request = urllib.request.Request(
-        f"{inbox['url']}/{inbox['channel']}",
+        f"{inbox['url']}/{channel or inbox['channel']}",
         data=json.dumps(envelope).encode(),
         method='POST',
         headers={
@@ -431,6 +482,19 @@ def get_trigger_date(reminder: 'Reminder'):
         trigger_date = _as_datetime(next_date) - parse_freq(reminder.early)
     return trigger_date, next_date
 
+def notice_priority(reminder: 'Reminder', early: bool, late: bool) -> int | None:
+    """A notice's priority (1-5): the reminder's own, else the inbox default, else
+    3. An early notice is quiet (at most 2); a late re-notification is one step
+    louder. None when nothing sets or adjusts it, leaving the notifier's default."""
+    if reminder.priority is None and not (early or late):
+        return None
+    base = reminder.priority or (INBOX or {}).get('priority') or 3
+    if early:
+        return min(base, 2)
+    if late:
+        return min(base + 1, 5)
+    return base
+
 def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     name = reminder.name
     reminder_id = slugify(name)
@@ -454,9 +518,12 @@ def check_reminder(reminder: 'Reminder', state: dict, seen: dict) -> None:
     elif entry and entry['last_notified'] + calc_cooldown(reminder) > NOW:
         return
 
-    is_late = bool(entry and entry['target_date'] == target_date)
+    is_early = NOW < _as_datetime(next_date)
+    is_late = bool(entry and entry['target_date'] == target_date) and not is_early
     send_notification(name, reminder.desc, due=next_date, late=is_late,
-                      key=message_key('reminder', reminder_id))
+                      key=message_key('reminder', reminder_id),
+                      priority=notice_priority(reminder, is_early, is_late),
+                      link=reminder.link, tags=reminder.tags)
     state[reminder_id] = {'last_notified': NOW, 'target_date': target_date}
 
 def check_reminders(reminders: list, state: dict, seen: dict, source: str) -> None:
