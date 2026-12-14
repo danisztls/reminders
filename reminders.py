@@ -42,6 +42,7 @@ WEEKDAYS = {name: i for i, name in enumerate(_DAY_NAMES)}
 WEEKDAYS |= {name[:3]: i for i, name in enumerate(_DAY_NAMES)}
 
 WARNINGS = []
+ERROR_TAGS = {'': ['reminders']}  # errors share a channel (`ops`) with other tools
 
 def warn(msg: str) -> None:
     WARNINGS.append(msg)
@@ -64,7 +65,7 @@ def fatal(msg: str) -> None:
         if INBOX:
             try:
                 post_to_inbox(INBOX, "Reminders: error", msg, level='error', key='reminders-error',
-                              channel=INBOX['error_channel'])
+                              tags=ERROR_TAGS, channel=INBOX['error_channel'])
                 delivered = True
             except Exception:
                 pass  # never let a broken notifier mask the original error
@@ -198,7 +199,7 @@ paths:
 #   channel: reminders
 #   token: inb_...
 #   priority: 3
-#   error_channel: reminders-ops  # file, entry and config errors, instead of `channel`
+#   error_channel: ops  # file, entry and config errors, tagged `reminders`
 #   feedback: true      # offer a `done` answer that completes the reminder
 #   schedule: true      # have the inbox deliver upcoming notices on time
     '''
@@ -312,11 +313,13 @@ def send_notification(title: str, body: str | None = None, *, due=None, late: bo
                       link: str | None = None, tags: dict | list | None = None,
                       ask_done: bool = False) -> None:
     """Deliver one notification: to the inbox when configured, else notify-send.
-    Errors (level 'error') go to the inbox's error channel. `ask_done` offers
+    Errors (level 'error') go to the inbox's error channel, tagged `reminders`
+    since other tools may share it. `ask_done` offers
     the inbox's `done` feedback choice, read back by `sync_feedback`."""
     if INBOX:
         post_to_inbox(INBOX, title, body, due=due, late=late, key=key, level=level,
-                      priority=priority, link=link, tags=tags,
+                      priority=priority, link=link,
+                      tags=ERROR_TAGS if level == 'error' else tags,
                       feedback=ask_done and INBOX['feedback'],
                       channel=INBOX['error_channel'] if level == 'error' else None)
     else:
@@ -371,7 +374,7 @@ def load_inbox(config: dict) -> dict | None:
     url = str(block.get('url') or os.getenv('INBOX_URL', '')).rstrip('/')
     token = str(block.get('token') or os.getenv('INBOX_TOKEN', ''))
     channel = str(block.get('channel') or 'reminders')
-    error_channel = str(block.get('error_channel') or channel)
+    error_channel = str(block.get('error_channel') or 'ops')
     priority = block.get('priority')
     if not url.startswith(('https://', 'http://')):
         raise ValueError("inbox needs a url (or INBOX_URL)")

@@ -528,7 +528,7 @@ def test_select_reminder_no_reminders_exits(monkeypatch, tmp_path):
 # --- inbox ---
 
 INBOX = {'url': 'https://inbox.example', 'token': 'inb_test', 'channel': 'reminders',
-         'error_channel': 'reminders', 'priority': None, 'feedback': True, 'schedule': True}
+         'error_channel': 'ops', 'priority': None, 'feedback': True, 'schedule': True}
 
 
 class FakeResponse:
@@ -595,7 +595,7 @@ def test_load_inbox_defaults_and_env(monkeypatch):
     monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
     assert r.load_inbox({'inbox': {}}) == {
         'url': 'https://inbox.example', 'token': 'inb_env', 'channel': 'reminders',
-        'error_channel': 'reminders', 'priority': None, 'feedback': True, 'schedule': True}
+        'error_channel': 'ops', 'priority': None, 'feedback': True, 'schedule': True}
 
 
 def test_load_inbox_config_beats_env(monkeypatch):
@@ -805,10 +805,14 @@ def test_notice_tags_state(early, late, state):
     assert r.notice_tags(reminder, early, late) == {'state': [state], 'schedule': ['once']}
 
 
-def test_errors_carry_no_tags_or_feedback(posts):
+def test_errors_are_tagged_and_ask_nothing(monkeypatch, posts):
+    monkeypatch.setenv('INVOCATION_ID', 'abc')
     r.report_file_error('/x.yaml', OSError('gone'), {})
-    envelope = posts[0]['envelope']
-    assert 'tags' not in envelope and 'feedback' not in envelope
+    with pytest.raises(SystemExit):
+        r.fatal('invalid config')
+    for post in posts:
+        assert post['envelope']['tags'] == {'': ['reminders']}
+        assert 'feedback' not in post['envelope']
 
 
 def test_feedback_off_asks_nothing(monkeypatch, posts):

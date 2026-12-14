@@ -60,14 +60,14 @@ paths:
 inbox:
   url: https://inbox.example.org
   channel: reminders # the default
-  error_channel: reminders-ops # optional: file, entry and config errors go here instead of `channel`
+  error_channel: ops # optional (default: ops): file, entry and config errors, tagged `reminders`
   feedback: true # the default: messages offer a `done` answer (see below)
   schedule: true # the default: the inbox delivers upcoming notices on time (see below)
   token: inb_... # or set INBOX_TOKEN
   priority: 3 # optional, 1-5
 ```
 
-`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a `key` for that occurrence, so a late re-notification replaces the earlier message and comes in as a warning, while the next occurrence is a new message. File, entry and config errors are posted as errors, to `error_channel` when set. A reminder's own `priority`, `link` and `tags` go into its message; without a `priority` it uses the block's, and an `early` notice is sent quietly (at most 2) while a late re-notification goes one step louder.
+`url` and `token` fall back to the `INBOX_URL` and `INBOX_TOKEN` environment variables. With an inbox configured, `notify-send` isn't used or needed. Each reminder posts its name as the title, its `desc` as the body and its due date in `meta`, under a `key` for that occurrence, so a late re-notification replaces the earlier message and comes in as a warning, while the next occurrence is a new message. File, entry and config errors are posted as errors to `error_channel` (default `ops`, a channel other tools can share), tagged `reminders`. A reminder's own `priority`, `link` and `tags` go into its message; without a `priority` it uses the block's, and an `early` notice is sent quietly (at most 2) while a late re-notification goes one step louder.
 
 Messages carry tags in groups the inbox can filter a channel by: `state` (`early`, `due` or `late`) and `schedule` (`once`, `recurring`, `weekly`, `monthly` or `yearly`), with the reminder's own `tags` in no group.
 
@@ -125,7 +125,7 @@ The hourly check never modifies your reminder files, except to apply a `done` an
 
 Notification state (which occurrences have already been announced) lives in `$XDG_DATA_HOME/reminders/state.json` and is pruned of stale entries automatically. Deleting it is harmless — it only means already-notified reminders may notify once more.
 
-Malformed files or entries don't abort the run: they are skipped with a warning on stderr (visible in `journalctl`) and a notification (to the inbox's `error_channel`, when set) that repeats once a day until the file is fixed, or sooner when its problems change.
+Malformed files or entries don't abort the run: they are skipped with a warning on stderr (visible in `journalctl`) and a notification (to the inbox's `error_channel`) that repeats once a day until the file is fixed, or sooner when its problems change.
 
 ## Automation
 
