@@ -604,6 +604,14 @@ def test_load_inbox_config_beats_env(monkeypatch):
     assert inbox['token'] == 'inb_cfg' and inbox['channel'] == 'todo'
 
 
+def test_load_inbox_upgrades_http_to_https(monkeypatch, capsys):
+    monkeypatch.setenv('INBOX_TOKEN', 'inb_env')
+    inbox = r.load_inbox({'inbox': {'url': 'HTTP://inbox.example/'}})
+    assert inbox['url'] == 'https://inbox.example'
+    assert 'https://inbox.example' in capsys.readouterr().err
+    assert not r.WARNINGS
+
+
 @pytest.mark.parametrize('block', [
     {'token': 'inb_x'},  # no url
     {'url': 'https://a.example'},  # no token

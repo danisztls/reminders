@@ -376,6 +376,11 @@ def load_inbox(config: dict) -> dict | None:
     channel = str(block.get('channel') or 'reminders')
     error_channel = str(block.get('error_channel') or 'ops')
     priority = block.get('priority')
+    if url[:7].lower() == 'http://':
+        # Over http the token would cross the network in the clear before the inbox could redirect.
+        url = 'https://' + url[7:]
+        # Not warn(): that marks the run unclean, which would stop state pruning for good.
+        print(f"reminders: inbox url is http://, using {url} instead", file=sys.stderr)
     if not url.startswith(('https://', 'http://')):
         raise ValueError("inbox needs a url (or INBOX_URL)")
     if not token:
