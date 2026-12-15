@@ -652,7 +652,7 @@ def test_late_refire_is_a_warning_with_the_same_key(monkeypatch, posts):
                          'target_date': '2026-06-10', 'done': False}}
     r.check_reminders([r.Reminder(name='Dentist', next=datetime.date(2026, 6, 10))], state, {}, 'test')
     envelope = posts[0]['envelope']
-    assert envelope['level'] == {'name': 'late', 'tone': 'warning', 'icon': 'clock-alert'}
+    assert envelope['level'] == {'name': 'late', 'tone': 'warning', 'icon': 'alarm-clock'}
     assert envelope['meta'] == {'due': '2026-06-10', 'late': True}
     assert envelope['key'] == r.occurrence_key('dentist', datetime.date(2026, 6, 10))
     assert envelope['tags']['state'] == ['late']

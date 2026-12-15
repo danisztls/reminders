@@ -406,7 +406,7 @@ def _cut_bytes(text: str, limit: int) -> str:
     return encoded[:limit - 3].decode(errors='ignore') + '…'
 
 # The inbox's level for a late notice: its own word, in the warning tone. An on-time one has none.
-LATE_LEVEL = {'name': 'late', 'tone': 'warning', 'icon': 'clock-alert'}
+LATE_LEVEL = {'name': 'late', 'tone': 'warning', 'icon': 'alarm-clock'}
 
 def inbox_envelope(inbox: dict, title: str, body: str | None = None, *, due=None,
                    late: bool = False, key: str | None = None, level: str | dict | None = None,
