@@ -632,23 +632,24 @@ def _fixed_target(reminder: 'Reminder'):
             delta -= 7
         return TODAY + datetime.timedelta(days=delta)
 
+    if reminder.monthly is None and not reminder.yearly:
+        return None
+
+    # The earliest eligible occurrence can fall in the previous month or year.
+    start = TODAY - datetime.timedelta(days=7)
     if reminder.monthly is not None:
         day = reminder.monthly
-        target_date = _clamp_date(TODAY.year, TODAY.month, day)
-        if TODAY > target_date + datetime.timedelta(days=7):
-            next_m = TODAY.month % 12 + 1
-            next_y = TODAY.year + (1 if TODAY.month == 12 else 0)
-            target_date = _clamp_date(next_y, next_m, day)
+        target_date = _clamp_date(start.year, start.month, day)
+        if target_date < start:
+            following = start + relativedelta(months=1)
+            target_date = _clamp_date(following.year, following.month, day)
         return target_date
 
-    if reminder.yearly:
-        month, day = map(int, reminder.yearly.split('-'))
-        target_date = _clamp_date(TODAY.year, month, day)
-        if TODAY > target_date + datetime.timedelta(days=7):
-            target_date = _clamp_date(TODAY.year + 1, month, day)
-        return target_date
-
-    return None
+    month, day = map(int, reminder.yearly.split('-'))
+    target_date = _clamp_date(start.year, month, day)
+    if target_date < start:
+        target_date = _clamp_date(start.year + 1, month, day)
+    return target_date
 
 def is_fixed_schedule(reminder: 'Reminder') -> bool:
     return any(getattr(reminder, k) is not None for k in ('weekly', 'monthly', 'yearly'))

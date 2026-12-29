@@ -128,6 +128,34 @@ def test_monthly_december_advances_to_january(monkeypatch):
     assert target == datetime.date(2027, 1, 5)
 
 
+@pytest.mark.parametrize('schedule,previous,upcoming', [
+    ({'monthly': 31}, datetime.date(2026, 2, 28), datetime.date(2026, 3, 31)),
+    ({'monthly': 31}, datetime.date(2028, 2, 29), datetime.date(2028, 3, 31)),
+    ({'monthly': 30}, datetime.date(2026, 12, 30), datetime.date(2027, 1, 30)),
+    ({'yearly': '12-31'}, datetime.date(2026, 12, 31), datetime.date(2027, 12, 31)),
+])
+def test_late_window_crosses_calendar_boundaries(monkeypatch, schedule, previous, upcoming):
+    reminder = r.Reminder(name='x', **schedule)
+    freeze(monkeypatch, previous + datetime.timedelta(days=7))
+    assert r.get_trigger_date(reminder) == (previous, previous)
+    freeze(monkeypatch, previous + datetime.timedelta(days=8))
+    assert r.get_trigger_date(reminder) == (upcoming, upcoming)
+
+
+def test_done_in_january_only_silences_last_december(monkeypatch, notifications):
+    reminder = r.Reminder(name='Renew', yearly='12-31')
+    state = {}
+    freeze(monkeypatch, datetime.date(2027, 1, 1))
+    r.apply_done(reminder, 'test', r.NOW, state)
+    assert state['renew']['target_date'] == '2026-12-31'
+    r.check_reminders([reminder], state, {}, 'test')
+    assert not notifications
+
+    freeze(monkeypatch, datetime.date(2027, 12, 31))
+    r.check_reminders([reminder], state, {}, 'test')
+    assert len(notifications) == 1
+
+
 # --- weekly trigger ---
 
 def weekday_name(date: datetime.date) -> str:
